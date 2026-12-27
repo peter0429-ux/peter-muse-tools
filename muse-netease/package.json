@@ -1,0 +1,33 @@
+{
+  "name": "muse-netease",
+  "version": "0.1.0",
+  "description": "Self-hosted NetEase Cloud Music MCP connector for Muse: dual-era MCP 2026-07-28 / initialize, QR or cookie login, and account management without a browser.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "muse-netease": "./bin/muse-netease.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "vendor",
+    "deploy",
+    "docs",
+    "skills",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_NCM_API_LICENSE.txt",
+    "THIRD_PARTY_NETEASE_MUSIC_MCP_LICENSE.txt",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node bin/muse-netease.mjs serve --http",
+    "stdio": "node bin/muse-netease.mjs serve --stdio",
+    "login": "node bin/muse-netease.mjs login",
+    "test": "node --test"
+  }
+}

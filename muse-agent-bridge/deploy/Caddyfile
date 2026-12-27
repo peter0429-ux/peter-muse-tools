@@ -1,0 +1,5 @@
+# Replace with your domain, then run: caddy run --config deploy/Caddyfile
+# Caddy obtains and renews TLS certificates automatically.
+bridge.example.com {
+	reverse_proxy 127.0.0.1:8787
+}

@@ -1,0 +1,6 @@
+# Replace the domain with one you control, then run:
+#   caddy run --config deploy/Caddyfile
+# Caddy obtains and renews TLS certificates automatically.
+workbuddy.example.com {
+	reverse_proxy 127.0.0.1:8789
+}

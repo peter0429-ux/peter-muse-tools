@@ -1,0 +1,10 @@
+.git
+.gitignore
+.tmp-*
+.test-run.log
+node_modules
+test
+data
+bridge.env
+.env
+*.log

@@ -1,0 +1,32 @@
+{
+  "name": "muse-agent-bridge",
+  "version": "0.1.0",
+  "description": "Self-hosted MCP/REST bridge that lets Meta Muse delegate work to third-party agents and model APIs with arbitrary API keys.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "muse-agents": "./bin/muse-agents.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE",
+    "Dockerfile",
+    "docker-compose.yml",
+    "deploy",
+    "docs",
+    "examples",
+    "skills"
+  ],
+  "scripts": {
+    "start": "node src/cli.mjs serve --http",
+    "stdio": "node src/cli.mjs serve --stdio",
+    "doctor": "node src/cli.mjs doctor",
+    "test": "node --test"
+  }
+}

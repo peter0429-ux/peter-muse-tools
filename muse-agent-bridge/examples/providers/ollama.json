@@ -1,0 +1,9 @@
+{
+  "_note": "Local OpenAI-compatible endpoint without an API key. The bridge service must be able to reach this URL.",
+  "id": "ollama",
+  "label": "Local Ollama",
+  "kind": "openai",
+  "model": "YOUR_LOCAL_MODEL",
+  "baseUrl": "http://127.0.0.1:11434/v1",
+  "tools": ["files"]
+}

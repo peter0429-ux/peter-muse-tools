@@ -1,0 +1,10 @@
+{
+  "_note": "Replace id, label, baseUrl, model and the API-key reference for your gateway.",
+  "id": "openrouter",
+  "label": "OpenRouter",
+  "kind": "openai",
+  "model": "YOUR_PROVIDER/YOUR_MODEL",
+  "baseUrl": "https://openrouter.ai/api/v1",
+  "apiKey": { "env": "OPENROUTER_API_KEY" },
+  "tools": ["files"]
+}

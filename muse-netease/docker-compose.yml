@@ -1,0 +1,14 @@
+services:
+  connector:
+    build: .
+    image: muse-netease:local
+    restart: unless-stopped
+    environment:
+      MUSE_NETEASE_HOME: /data
+    env_file:
+      - path: ./muse-netease.env
+        required: false
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8788:8788"

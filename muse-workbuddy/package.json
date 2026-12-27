@@ -1,0 +1,30 @@
+{
+  "name": "muse-workbuddy",
+  "version": "0.1.0",
+  "description": "Self-hosted WorkBuddy MCP connector for Muse: multi-account login and switching, daily check-in with status confirmation, and WorkBuddy subagents (model+tools and WorkBuddy Code CLI).",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "muse-workbuddy": "./bin/muse-workbuddy.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "deploy",
+    "docs",
+    "skills",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node bin/muse-workbuddy.mjs serve --http",
+    "stdio": "node bin/muse-workbuddy.mjs serve --stdio",
+    "login": "node bin/muse-workbuddy.mjs login",
+    "test": "node --test"
+  }
+}

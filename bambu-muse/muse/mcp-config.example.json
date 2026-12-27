@@ -1,0 +1,13 @@
+{
+  "_说明": "把这一段合并进 Muse 的 mcpServers（例如 ~/.workbuddy/mcp.json）。把 <云电脑地址> 换成云电脑公网 IP/域名，token 用 `bambu-muse token` 的值。走 SSH 隧道时 url 填 http://127.0.0.1:8787/mcp。",
+  "mcpServers": {
+    "bambu-muse": {
+      "type": "streamableHttp",
+      "url": "http://<云电脑地址>:8787/mcp",
+      "headers": {
+        "Authorization": "Bearer <bambu-muse 的 server.token>"
+      },
+      "timeout": 600000
+    }
+  }
+}

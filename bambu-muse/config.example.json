@@ -1,0 +1,39 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8787,
+    "token": "（首次运行 bambu-muse token 会自动生成，别手填）"
+  },
+  "studio": {
+    "bin": "",
+    "resources": "",
+    "data_dir": "",
+    "use_xvfb": true,
+    "timeout_s": 420
+  },
+  "engine": {
+    "dir": "~/bambu-cloud-mcp",
+    "entry": "dist/index.js",
+    "enabled": true,
+    "timeout_s": 240,
+    "env": {}
+  },
+  "jobs_dir": "~/.local/share/bambu-muse/jobs",
+  "default_printer": "x2d",
+  "printers": {
+    "x2d": {
+      "label": "拓竹 X2D（双喷嘴）",
+      "model": "X2D",
+      "machine_preset": "Bambu Lab X2D 0.4 nozzle",
+      "process_preset": "0.20mm Standard @BBL X2D",
+      "filament_preset": "Bambu PLA Basic @BBL X2D 0.4 nozzle"
+    },
+    "a1": {
+      "label": "拓竹 A1",
+      "model": "A1",
+      "machine_preset": "Bambu Lab A1 0.4 nozzle",
+      "process_preset": "0.20mm Standard @BBL A1",
+      "filament_preset": "Bambu PLA Basic @BBL A1"
+    }
+  }
+}

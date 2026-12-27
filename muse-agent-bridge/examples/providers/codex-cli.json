@@ -1,0 +1,13 @@
+{
+  "_note": "Example only. Verify flags with `codex exec --help`; remove apiKey/env if Codex CLI already has its own authentication.",
+  "id": "codex-cli",
+  "label": "Codex CLI",
+  "kind": "cli",
+  "command": "codex",
+  "args": ["exec", "--json", "--full-auto", "-"],
+  "promptMode": "stdin",
+  "resultFormat": "codex-jsonl",
+  "apiKey": { "env": "OPENAI_API_KEY" },
+  "env": { "OPENAI_API_KEY": "${apiKey}" },
+  "timeoutSeconds": 1800
+}

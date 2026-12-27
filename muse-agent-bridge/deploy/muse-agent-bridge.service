@@ -1,0 +1,21 @@
+[Unit]
+Description=Muse Agent Bridge (MCP/REST bridge for Muse subagents)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muse
+Group=muse
+WorkingDirectory=/opt/muse-agent-bridge
+# The bridge home defaults to this service user's ~/.muse-agent-bridge.
+EnvironmentFile=-/etc/muse-agent-bridge/env
+ExecStart=/usr/bin/node /opt/muse-agent-bridge/src/cli.mjs serve --http --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

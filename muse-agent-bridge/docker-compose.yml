@@ -1,0 +1,15 @@
+services:
+  bridge:
+    build: .
+    image: muse-agent-bridge:local
+    restart: unless-stopped
+    environment:
+      MUSE_AGENTS_HOME: /data
+    env_file:
+      - path: ./bridge.env
+        required: false
+    volumes:
+      - ./data:/data
+      - ./workspace:/workspace
+    ports:
+      - "127.0.0.1:8787:8787"

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# bili-muse 启动器（Linux / macOS / Git Bash）
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec "$DIR/.venv/bin/python" -m bili_muse "$@"

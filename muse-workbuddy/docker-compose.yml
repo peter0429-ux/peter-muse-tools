@@ -1,0 +1,15 @@
+services:
+  connector:
+    build: .
+    image: muse-workbuddy:local
+    restart: unless-stopped
+    env_file:
+      - path: deploy/muse-workbuddy.env
+        required: false
+    ports:
+      - "127.0.0.1:8789:8789"
+    volumes:
+      - muse-workbuddy-data:/data
+
+volumes:
+  muse-workbuddy-data:

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bambu-muse"
+version = "0.1.0"
+description = "给 Muse 用的拓竹 3D 打印工具：本机 Bambu Studio 无头切片 + 拓竹云派发/起打/状态，Streamable HTTP MCP 端点"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+bambu-muse = "bambu_muse.__main__:main"
+
+[tool.setuptools]
+packages = ["bambu_muse"]

@@ -1,0 +1,21 @@
+[Unit]
+Description=Muse WorkBuddy connector (MCP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muse
+Group=muse
+WorkingDirectory=/opt/muse-workbuddy
+# The connector home defaults to this service user's ~/.muse-workbuddy.
+EnvironmentFile=-/etc/muse-workbuddy/env
+ExecStart=/usr/bin/node /opt/muse-workbuddy/bin/muse-workbuddy.mjs serve --http --host 127.0.0.1 --port 8789
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

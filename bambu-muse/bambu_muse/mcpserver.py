@@ -1,0 +1,561 @@
+"""bambu-muse 的 Streamable HTTP MCP 服务（零第三方依赖，仅标准库）。
+
+协议要点（MCP 2025-03-26 / 2025-06-18 Streamable HTTP 的无状态子集）：
+  * 单一端点 POST /mcp，JSON-RPC 2.0；带 Authorization: Bearer <token>
+  * 通知（无 id）返回 202 Accepted；请求返回 application/json
+  * GET /mcp 返回 405（本服务不主动开 SSE 流）；DELETE /mcp 返回 200
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import __version__
+from . import cloud
+from . import config as C
+from . import diagnose
+from . import jobs as J
+from . import slicer as S
+from .presets import PresetError
+from .studio import locate
+
+MAX_BODY = 120 * 1024 * 1024
+SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+UPLOAD_EXTS = {".stl", ".3mf", ".step", ".stp", ".obj"}
+_SLICE_LOCK = threading.Lock()
+
+INSTRUCTIONS = (
+    "bambu-muse：云电脑上的拓竹 3D 打印工具。切片由本机 Bambu Studio 命令行完成；"
+    "派发/起打/状态/暂停走拓竹云（打印机保持云模式，Handy 照常可用，需要已安装云引擎）。"
+    "典型流程：1) bambu_slice 切片并看预计时间/耗材；2) 把切片结果交给云引擎做 preflight（bambu_engine_tools "
+    "查看引擎工具与参数，bambu_engine_call 调用）；3) 拿到 preview_id 后调用 bambu_print 并显式传 confirm=true 起打；"
+    "4) bambu_status 看进度。起打、暂停、继续、停止都必须带 confirm=true。"
+)
+
+
+class ToolError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# 工具实现
+# --------------------------------------------------------------------------- #
+
+def _uploads_dir() -> Path:
+    d = C.data_dir() / "uploads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _save_upload(filename: str, content_b64: str) -> dict:
+    name = Path(str(filename or "")).name
+    ext = Path(name).suffix.lower()
+    if not name or ext not in UPLOAD_EXTS:
+        raise ToolError(f"只接受 {'/'.join(sorted(UPLOAD_EXTS))} 文件，收到：{filename!r}")
+    try:
+        raw = base64.b64decode(content_b64, validate=False)
+    except Exception as exc:  # noqa: BLE001
+        raise ToolError(f"content_base64 解码失败：{exc}") from exc
+    if not raw:
+        raise ToolError("文件内容为空")
+    if len(raw) > 80 * 1024 * 1024:
+        raise ToolError("模型过大（>80MB），请直接放到云电脑上用 bambu_slice 的 model_path")
+    stem = J.safe_stem(name)
+    target = _uploads_dir() / f"{stem}{ext}"
+    i = 1
+    while target.exists() and hashlib.sha256(target.read_bytes()).hexdigest() != hashlib.sha256(raw).hexdigest():
+        i += 1
+        target = _uploads_dir() / f"{stem}_{i}{ext}"
+    target.write_bytes(raw)
+    return {"path": str(target), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _printer_conf(cfg: dict, key: str) -> dict:
+    printers = cfg.get("printers") or {}
+    if key not in printers:
+        raise ToolError(f"未知打印机 {key!r}；配置里有：{', '.join(printers)}")
+    return printers[key]
+
+
+def t_doctor(cfg: dict, args: dict) -> dict:
+    return diagnose.report(cfg)
+
+
+def t_printers(cfg: dict, args: dict) -> dict:
+    printers = cfg.get("printers") or {}
+    return {
+        "default": cfg.get("default_printer"),
+        "printers": [{
+            "key": k, "label": v.get("label") or v.get("model"), "model": v.get("model"),
+            "default_process": v.get("process_preset"), "default_filament": v.get("filament_preset"),
+        } for k, v in printers.items()],
+    }
+
+
+def t_list_presets(cfg: dict, args: dict) -> dict:
+    kind = args.get("kind") or "process"
+    if kind not in ("machine", "process", "filament"):
+        raise ToolError("kind 只能是 machine / process / filament")
+    studio, lib = _env(cfg)
+    query = (args.get("query") or "").strip()
+    if not query and args.get("printer"):
+        query = str(_printer_conf(cfg, args["printer"]).get("model") or "")
+    names = lib.list(kind, query)
+    return {"kind": kind, "query": query, "count": len(names), "presets": names[:80], "truncated": len(names) > 80}
+
+
+def _env(cfg: dict):
+    try:
+        return S.load_env(cfg)
+    except Exception as exc:  # noqa: BLE001
+        raise ToolError(str(exc)) from exc
+
+
+def t_upload_model(cfg: dict, args: dict) -> dict:
+    return _save_upload(args.get("filename", ""), args.get("content_base64", ""))
+
+
+def t_slice(cfg: dict, args: dict) -> dict:
+    model_path = args.get("model_path")
+    if not model_path and args.get("model_base64"):
+        if not args.get("filename"):
+            raise ToolError("传 model_base64 时必须同时给 filename（带扩展名，如 cube.stl）")
+        model_path = _save_upload(args["filename"], args["model_base64"])["path"]
+    if not model_path:
+        raise ToolError("需要 model_path（云电脑上的文件路径）或 model_base64 + filename")
+    t0 = time.time()
+    with _SLICE_LOCK:
+        try:
+            job = S.slice_model(
+                cfg, model_path=model_path, printer=args.get("printer"),
+                process=args.get("process"), filaments=args.get("filaments") or None,
+                plate=int(args.get("plate") or 1),
+                arrange=bool(args.get("arrange", True)),
+                orient=bool(args.get("orient", False)),
+                overrides=args.get("overrides") or None,
+            )
+        except (PresetError, S.SliceError) as exc:
+            raise ToolError(str(exc)) from exc
+    summ = S.slice_summary(job)
+    jdir = C.jobs_dir(cfg) / job["job_id"]
+    summ.update({
+        "job_dir": str(jdir),
+        "abs_gcode_3mf": str(jdir / job["artifacts"]["gcode_3mf"]),
+        "elapsed_s": round(time.time() - t0, 1),
+        "next": "切片完成。下一步：用云引擎做 preflight（bambu_engine_tools 看参数，bambu_engine_call 调 preflight_print），"
+                "拿到 preview_id 后调用 bambu_print 并带 confirm=true 才会真正起打。",
+    })
+    return summ
+
+
+def t_jobs(cfg: dict, args: dict) -> dict:
+    limit = max(1, min(int(args.get("limit") or 20), 100))
+    items = [S.slice_summary(j) for j in J.list_jobs(cfg, limit)]
+    return {"count": len(items), "jobs": items}
+
+
+def t_job(cfg: dict, args: dict) -> dict:
+    job = J.load(cfg, str(args.get("job_id") or ""))
+    if not job:
+        raise ToolError(f"找不到 job：{args.get('job_id')!r}")
+    jdir = C.jobs_dir(cfg) / job["job_id"]
+    out = dict(job)
+    if job.get("artifacts", {}).get("gcode_3mf"):
+        out["abs_gcode_3mf"] = str(jdir / job["artifacts"]["gcode_3mf"])
+    return out
+
+
+def _engine_result(raw: dict) -> dict:
+    content = raw.get("content") or []
+    has_media = any(isinstance(c, dict) and c.get("type") != "text" for c in content)
+    if has_media:
+        return {"__content__": content, "isError": bool(raw.get("isError"))}
+    n = cloud.normalize_call(raw)
+    out: dict = {"ok": n["ok"], "text": n["text"]}
+    if n["structured"] is not None:
+        out["structured"] = n["structured"]
+    return out
+
+
+def _engine(cfg: dict) -> cloud.Engine:
+    return cloud.Engine(cfg)
+
+
+def _engine_call(cfg: dict, tool: str, arguments: dict | None) -> dict:
+    try:
+        raw = _engine(cfg).call(tool, arguments or {})
+    except cloud.EngineError as exc:
+        raise ToolError(str(exc)) from exc
+    return _engine_result(raw)
+
+
+def _need_confirm(args: dict) -> None:
+    if args.get("confirm") is not True:
+        raise ToolError("这是不可逆的打印机动作，必须显式传 confirm=true 才会执行；请先向用户确认。")
+
+
+def t_status(cfg: dict, args: dict) -> dict:
+    a = {}
+    if args.get("printer"):
+        a["printer"] = args["printer"]
+    return _engine_call(cfg, "get_status", a)
+
+
+def t_preflight(cfg: dict, args: dict) -> dict:
+    eng_args = dict(args.get("arguments") or {})
+    for k, v in args.items():
+        if k in ("job_id", "arguments") or v is None:
+            continue
+        eng_args.setdefault(k, v)
+    if args.get("job_id"):
+        job = J.load(cfg, str(args["job_id"]))
+        if not job or job.get("status") != "sliced":
+            raise ToolError(f"job {args['job_id']!r} 不存在或未切片成功")
+        eng_args.setdefault("file", str(C.jobs_dir(cfg) / job["job_id"] / job["artifacts"]["gcode_3mf"]))
+    return _engine_call(cfg, "preflight_print", eng_args)
+
+
+def _confirm_action(cfg: dict, args: dict, tool: str) -> dict:
+    _need_confirm(args)
+    eng_args = dict(args.get("arguments") or {})
+    for k, v in args.items():
+        if k in ("confirm", "arguments", "preview_id") or v is None:
+            continue
+        eng_args.setdefault(k, v)
+    if args.get("preview_id"):
+        eng_args["preview_id"] = args["preview_id"]
+    return _engine_call(cfg, tool, eng_args)
+
+
+def t_print(cfg: dict, args: dict) -> dict:
+    return _confirm_action(cfg, args, "print_file")
+
+
+def t_pause(cfg: dict, args: dict) -> dict:
+    return _confirm_action(cfg, args, "pause_print")
+
+
+def t_resume(cfg: dict, args: dict) -> dict:
+    return _confirm_action(cfg, args, "resume_print")
+
+
+def t_stop(cfg: dict, args: dict) -> dict:
+    return _confirm_action(cfg, args, "stop_print")
+
+
+def t_engine_tools(cfg: dict, args: dict) -> dict:
+    try:
+        tools = _engine(cfg).list_tools()
+    except cloud.EngineError as exc:
+        raise ToolError(str(exc)) from exc
+    out = []
+    for t in tools:
+        desc = str(t.get("description") or "")
+        out.append({"name": t.get("name"), "description": desc if len(desc) <= 600 else desc[:600] + "…",
+                    "inputSchema": t.get("inputSchema")})
+    return {"count": len(out), "tools": out}
+
+
+def t_engine_call(cfg: dict, args: dict) -> dict:
+    tool = str(args.get("tool") or "").strip()
+    if not tool:
+        raise ToolError("缺少 tool（先用 bambu_engine_tools 看有哪些）")
+    if tool in cloud.DANGEROUS_TOOLS and args.get("confirm") is not True:
+        raise ToolError(f"{tool} 是打印机控制/不可逆动作，必须显式传 confirm=true 才会执行。")
+    return _engine_call(cfg, tool, args.get("arguments") or {})
+
+
+# --------------------------------------------------------------------------- #
+# 工具清单
+# --------------------------------------------------------------------------- #
+
+def _schema(props: dict | None = None, required: list[str] | None = None, extra: bool = False) -> dict:
+    s: dict = {"type": "object", "properties": props or {}}
+    if required:
+        s["required"] = required
+    if extra:
+        s["additionalProperties"] = True
+    return s
+
+
+P = lambda t, d="", **kw: {"type": t, "description": d, **kw}  # noqa: E731
+
+TOOLS: list[dict] = [
+    {"name": "bambu_doctor", "handler": t_doctor, "inputSchema": _schema(),
+     "description": "环境自检：Bambu Studio 定位、预设、xvfb、云引擎、云电脑配置。任何调用失败先跑它。"},
+    {"name": "bambu_printers", "handler": t_printers, "inputSchema": _schema(),
+     "description": "列出已配置的打印机（key、型号、默认工艺/耗材预设）。可选的 printer key 通常是 x2d / a1。"},
+    {"name": "bambu_list_presets", "handler": t_list_presets, "inputSchema": _schema({
+        "printer": P("string", "按打印机过滤（x2d / a1）"),
+        "kind": P("string", "machine / process / filament，默认 process", enum=["machine", "process", "filament"]),
+        "query": P("string", "名称关键词，如 '0.16' 或 'PLA'")}),
+     "description": "列出本机 Bambu Studio 自带的切片预设，用于给 bambu_slice 的 process / filaments 参数挑名字。"},
+    {"name": "bambu_upload_model", "handler": t_upload_model, "inputSchema": _schema({
+        "filename": P("string", "文件名（带扩展名，.stl/.3mf/.step/.obj）"),
+        "content_base64": P("string", "文件内容的 base64")}, ["filename", "content_base64"]),
+     "description": "把模型文件上传到云电脑的待切片目录，返回云电脑上的 path。适合 Muse 只能拿到文件内容时。"},
+    {"name": "bambu_slice", "handler": t_slice, "inputSchema": _schema({
+        "model_path": P("string", "云电脑上的模型路径（bambu_upload_model 的返回值，或本来就放在云电脑上的文件）"),
+        "model_base64": P("string", "模型内容 base64（与 filename 同传，免 upload 一步到位）"),
+        "filename": P("string", "配合 model_base64 的文件名"),
+        "printer": P("string", "打印机 key：x2d / a1，默认用配置的 default_printer"),
+        "process": P("string", "工艺预设名，默认用该打印机的默认工艺；先用 bambu_list_presets 查"),
+        "filaments": P("array", "耗材预设名列表（第 1 项=1 号槽），默认用打印机默认耗材", items={"type": "string"}),
+        "plate": P("integer", "要切的盘号，默认 1"),
+        "arrange": P("boolean", "自动排盘，默认 true"),
+        "orient": P("boolean", "自动定向，默认 false（保持模型原朝向）"),
+        "overrides": P("object", "工艺参数覆盖，如 {\"sparse_infill_density\":\"15%\",\"enable_support\":true}")}),
+     "description": "调用本机 Bambu Studio 无头切片：模型 → .gcode.3mf。返回 job_id、预计时间、耗材克数、产物路径。只切片，不碰打印机。"},
+    {"name": "bambu_jobs", "handler": t_jobs, "inputSchema": _schema({
+        "limit": P("integer", "最多返回条数，默认 20")}),
+     "description": "列出最近的切片/打印任务。"},
+    {"name": "bambu_job", "handler": t_job, "inputSchema": _schema({
+        "job_id": P("string", "任务 id")}, ["job_id"]),
+     "description": "查看单个任务的完整记录（输入、预设、统计、产物路径）。"},
+    {"name": "bambu_status", "handler": t_status, "inputSchema": _schema({
+        "printer": P("string", "引擎里的打印机标识（add_printer 时的 id）；只有一台时可省略")}),
+     "description": "实时打印状态：进度、层、剩余时间、喷嘴/热床温度、AMS 耗材、错误码（走云引擎 get_status）。"},
+    {"name": "bambu_preflight_print", "handler": t_preflight, "inputSchema": _schema({
+        "job_id": P("string", "把该任务的 .gcode.3mf 作为待打印文件传给引擎"),
+        "printer": P("string", "打印机标识"),
+        "arguments": P("object", "原样透传给引擎 preflight_print 的参数（参数名以 bambu_engine_tools 为准）")}, extra=True),
+     "description": "打印前检查（耗材匹配、AMS 槽位、用量），返回一次性 preview_id；不上传、不起打。"},
+    {"name": "bambu_print", "handler": t_print, "inputSchema": _schema({
+        "confirm": P("boolean", "必须显式 true 才会起打"),
+        "preview_id": P("string", "bambu_preflight_print 返回的 preview_id"),
+        "printer": P("string", "打印机标识（可选）"),
+        "plate": P("integer", "盘号（可选）"),
+        "ams_slot": P("integer", "单色：AMS 槽位 0=A1 … 15=D4"),
+        "ams_mapping": P("object", "多色：{项目耗材编号: AMS 槽位}，必须与 preflight 一致"),
+        "arguments": P("object", "其它透传给引擎 print_file 的参数")}, ["confirm"]),
+     "description": "通过拓竹云起打已 preflight 的切片文件（走引擎 print_file）。必须 confirm=true。返回 print_outcome。"},
+    {"name": "bambu_pause", "handler": t_pause, "inputSchema": _schema({
+        "confirm": P("boolean", "必须显式 true"), "printer": P("string", "打印机标识"),
+        "arguments": P("object", "透传参数")}, ["confirm"]),
+     "description": "暂停当前打印（云引擎 pause_print）。必须 confirm=true。云模式下暂停/恢复/停止依赖引擎的签名设置。"},
+    {"name": "bambu_resume", "handler": t_resume, "inputSchema": _schema({
+        "confirm": P("boolean", "必须显式 true"), "printer": P("string", "打印机标识"),
+        "arguments": P("object", "透传参数")}, ["confirm"]),
+     "description": "继续当前打印（云引擎 resume_print）。必须 confirm=true。"},
+    {"name": "bambu_stop", "handler": t_stop, "inputSchema": _schema({
+        "confirm": P("boolean", "必须显式 true"), "printer": P("string", "打印机标识"),
+        "arguments": P("object", "透传参数")}, ["confirm"]),
+     "description": "停止/取消当前打印（云引擎 stop_print）。必须 confirm=true且先向用户确认。"},
+    {"name": "bambu_engine_tools", "handler": t_engine_tools, "inputSchema": _schema(),
+     "description": "列出云引擎（bambu-cloud-mcp）暴露的全部工具及其参数，用于取消歧义、走引擎原生流程（slice_for_print / preflight_print / print_file / camera_snapshot 等）。"},
+    {"name": "bambu_engine_call", "handler": t_engine_call, "inputSchema": _schema({
+        "tool": P("string", "引擎工具名"),
+        "arguments": P("object", "引擎工具参数（照抄 bambu_engine_tools 的 inputSchema）"),
+        "confirm": P("boolean", "调用 print_file/pause_print/resume_print/stop_print 等控制类工具时必须 true")}, ["tool"]),
+     "description": "直接调用云引擎的任意工具（高级/兜底用）。控制类工具必须 confirm=true。"},
+]
+TOOL_INDEX = {t["name"]: t for t in TOOLS}
+
+
+def _public_tools() -> list[dict]:
+    return [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]} for t in TOOLS]
+
+
+# --------------------------------------------------------------------------- #
+# JSON-RPC 分发
+# --------------------------------------------------------------------------- #
+
+def _log_line(msg: str) -> None:
+    try:
+        p = C.log_dir() / "mcp.log"
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def _content_payload(val) -> dict:
+    if isinstance(val, dict) and "__content__" in val:
+        out = {"content": val["__content__"], "isError": bool(val.get("isError"))}
+        if val.get("structured") is not None:
+            out["structuredContent"] = val["structured"]
+        return out
+    text = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, indent=1, default=str)
+    payload: dict = {"content": [{"type": "text", "text": text}], "isError": False}
+    if isinstance(val, dict):
+        payload["structuredContent"] = val
+    return payload
+
+
+def handle_jsonrpc(cfg: dict, msg: dict) -> dict | None:
+    """处理单条 JSON-RPC 消息；通知返回 None。"""
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    is_notification = "id" not in msg or rid is None
+
+    if method == "initialize":
+        req_ver = params.get("protocolVersion")
+        ver = req_ver if req_ver in SUPPORTED_PROTOCOLS else "2025-06-18"
+        return {"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": ver,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "bambu-muse", "title": "Bambu Muse", "version": __version__},
+            "instructions": INSTRUCTIONS,
+        }}
+    if is_notification:
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": _public_tools()}}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        tool = TOOL_INDEX.get(name)
+        if not tool:
+            return {"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": f"未知工具：{name}。可用：{', '.join(TOOL_INDEX)}"}], "isError": True}}
+        t0 = time.time()
+        try:
+            if not isinstance(arguments, dict):
+                raise ToolError("arguments 必须是对象")
+            val = tool["handler"](cfg, arguments)
+            ok = True
+            payload = _content_payload(val)
+        except ToolError as exc:
+            ok = False
+            payload = {"content": [{"type": "text", "text": f"错误：{exc}"}], "isError": True}
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            _log_line(f"EXC {name}: {traceback.format_exc(limit=6)}")
+            payload = {"content": [{"type": "text", "text": f"内部错误：{type(exc).__name__}: {exc}"}], "isError": True}
+        _log_line(f"CALL {name} ok={ok} {round(time.time() - t0, 1)}s args={json.dumps(arguments, ensure_ascii=False)[:200]}")
+        return {"jsonrpc": "2.0", "id": rid, "result": payload}
+    if method in ("resources/list", "prompts/list"):
+        key = "resources" if method.startswith("resources") else "prompts"
+        return {"jsonrpc": "2.0", "id": rid, "result": {key: []}}
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+# --------------------------------------------------------------------------- #
+# HTTP 层
+# --------------------------------------------------------------------------- #
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = f"bambu-muse/{__version__}"
+    cfg: dict = {}
+    quiet: bool = False
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        if not self.quiet:
+            _log_line(f"HTTP {self.address_string()} {fmt % args}")
+
+    def _send_json(self, code: int, obj=None, headers: dict | None = None, raw: bytes | None = None) -> None:
+        body = raw if raw is not None else (json.dumps(obj, ensure_ascii=False).encode("utf-8") if obj is not None else b"")
+        self.send_response(code)
+        if obj is not None or raw is not None:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        token = str((self.cfg.get("server") or {}).get("token") or "")
+        hdr = self.headers.get("Authorization") or ""
+        if hdr.lower().startswith("bearer "):
+            got = hdr[7:].strip()
+            return bool(token) and _consteq(got, token)
+        return False
+
+    def do_GET(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if path == "/healthz":
+            return self._send_json(200, {"ok": True, "name": "bambu-muse", "version": __version__})
+        if path in ("/mcp", "/mcp/"):
+            return self._send_json(405, {"error": "本服务不提供 SSE 流，请用 POST /mcp"}, headers={"Allow": "POST, DELETE"})
+        return self._send_json(404, {"error": "not found"})
+
+    def do_DELETE(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if path in ("/mcp", "/mcp/"):
+            if not self._authorized():
+                return self._send_json(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
+            return self._send_json(200, {})
+        return self._send_json(404, {"error": "not found"})
+
+    def do_POST(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if path not in ("/mcp", "/mcp/"):
+            return self._send_json(404, {"error": "not found"})
+        if not self._authorized():
+            return self._send_json(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return self._send_json(400, {"jsonrpc": "2.0", "id": None,
+                                         "error": {"code": -32600, "message": "empty body"}})
+        if length > MAX_BODY:
+            return self._send_json(413, {"error": "payload too large"})
+        body = self.rfile.read(length)
+        try:
+            msg = json.loads(body.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return self._send_json(400, {"jsonrpc": "2.0", "id": None,
+                                         "error": {"code": -32700, "message": "parse error"}})
+
+        if isinstance(msg, list):  # 兼容批量（2025-03-26 及更早）
+            out = [r for r in (handle_jsonrpc(self.cfg, m) for m in msg if isinstance(m, dict)) if r is not None]
+            if not out:
+                return self._send_json(202, None, raw=b"")
+            return self._send_json(200, out)
+        if not isinstance(msg, dict):
+            return self._send_json(400, {"jsonrpc": "2.0", "id": None,
+                                         "error": {"code": -32600, "message": "invalid request"}})
+        resp = handle_jsonrpc(self.cfg, msg)
+        if resp is None:
+            return self._send_json(202, None, raw=b"")
+        return self._send_json(200, resp)
+
+
+def _consteq(a: str, b: str) -> bool:
+    import hmac
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_server(cfg: dict, host: str | None = None, port: int | None = None, quiet: bool = False) -> _Server:
+    scfg = cfg.get("server") or {}
+    h = host or scfg.get("host") or "0.0.0.0"
+    p = int(port if port is not None else (scfg.get("port") or 8787))
+    handler = type("BoundHandler", (_Handler,), {"cfg": cfg, "quiet": quiet})
+    return _Server((h, p), handler)
+
+
+def serve(cfg: dict, host: str | None = None, port: int | None = None) -> None:
+    scfg = cfg.get("server") or {}
+    h = host or scfg.get("host") or "0.0.0.0"
+    p = int(port if port is not None else (scfg.get("port") or 8787))
+    srv = make_server(cfg, h, p)
+    _log_line(f"serve on http://{h}:{p}/mcp")
+    print(f"bambu-muse MCP 已启动：http://{h}:{p}/mcp  （健康检查 /healthz）")
+    print(f"令牌：见 {C.config_path()} 的 server.token（或用环境变量 BAMBU_MUSE_TOKEN）")
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("\n收到 Ctrl+C，停止服务。")
+    finally:
+        srv.server_close()
