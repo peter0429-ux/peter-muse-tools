@@ -1,6 +1,21 @@
-"""测试用的假下游 MCP 引擎（stdio，一行一个 JSON），模拟 bambu-cloud-mcp 的行为。"""
+"""测试用的假下游 MCP 引擎（stdio，一行一个 JSON），模拟 bambu-cloud-mcp 的行为。
+
+环境变量 FAKE_ENGINE_STATUS_JSON 可覆盖 get_status(format=json) 返回的原始状态（测试/联调用）。
+"""
 import json
+import os
 import sys
+
+DEFAULT_STATUS = {
+    "gcode_state": "IDLE",
+    "nozzle_temper": 24,
+    "bed_temper": 23,
+    "ams": {"ams": [{"id": "0", "tray": [
+        {"id": "0", "tray_type": "PLA", "tray_sub_brands": "PLA Basic", "tray_color": "00AE42FF", "remain": 87},
+        {"id": "1", "tray_type": "", "tray_color": "00000000", "remain": -1},
+    ]}]},
+    "device": {"nozzle": {"info": [{"id": 0, "diameter": 0.4}, {"id": 1, "diameter": 0.4}]}},
+}
 
 
 def send(obj):
@@ -34,8 +49,14 @@ for line in sys.stdin:
         name = msg["params"]["name"]
         args = msg["params"].get("arguments") or {}
         if name == "get_status":
-            res = {"content": [{"type": "text", "text": json.dumps({"printer": args.get("printer"), "state": "IDLE", "progress": 0})}],
-                   "structuredContent": {"state": "IDLE", "echo": args}}
+            if args.get("format") == "json":
+                raw = os.environ.get("FAKE_ENGINE_STATUS_JSON")
+                status = json.loads(raw) if raw else DEFAULT_STATUS
+                res = {"content": [{"type": "text", "text": json.dumps(status, ensure_ascii=False)}],
+                       "structuredContent": {"state": status.get("gcode_state", "UNKNOWN"), "echo": args}}
+            else:
+                res = {"content": [{"type": "text", "text": json.dumps({"printer": args.get("printer"), "state": "IDLE", "progress": 0})}],
+                       "structuredContent": {"state": "IDLE", "echo": args}}
         elif name == "print_file":
             res = {"content": [{"type": "text", "text": "print submitted"}],
                    "structuredContent": {"print_outcome": "started", "echo": args}}

@@ -26,14 +26,29 @@
       "model": "X2D",
       "machine_preset": "Bambu Lab X2D 0.4 nozzle",
       "process_preset": "0.20mm Standard @BBL X2D",
-      "filament_preset": "Bambu PLA Basic @BBL X2D 0.4 nozzle"
+      "filament_preset": "Bambu PLA Basic @BBL X2D 0.4 nozzle",
+      "engine_id": "",
+      "plate_type": ""
     },
     "a1": {
       "label": "拓竹 A1",
       "model": "A1",
       "machine_preset": "Bambu Lab A1 0.4 nozzle",
       "process_preset": "0.20mm Standard @BBL A1",
-      "filament_preset": "Bambu PLA Basic @BBL A1"
+      "filament_preset": "Bambu PLA Basic @BBL A1",
+      "engine_id": "",
+      "plate_type": ""
     }
+  },
+  "printer_sync": {
+    "enabled": true,
+    "engine_timeout_s": 25
+  },
+  "wiki": {
+    "enabled": true,
+    "lang": "zh",
+    "timeout_s": 10,
+    "cache_days": 7,
+    "max_pages": 2
   }
 }

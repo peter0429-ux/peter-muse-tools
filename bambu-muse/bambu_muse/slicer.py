@@ -331,6 +331,10 @@ def slice_model(
     reason = err_string or (f"exit code {rc}" if rc else "切片失败（未产出 G-code）")
     if "xcb" in log_tail.lower() or "could not connect to display" in log_tail.lower() or "qt.qpa" in log_tail.lower():
         reason += "；疑似缺少图形环境：请安装 xvfb（sudo apt install -y xvfb）或确认未禁用 use_xvfb"
+    if "not compatible with the plate type" in (err_string + " " + log_tail).lower():
+        reason += (f"；耗材与 Studio 默认热床板类型不兼容：在 config.json 的 printers.{printer_key}.plate_type "
+                   f"填你实际用的打印板（如 Textured PEI Plate / High Temp Plate / Cool Plate SuperTack），"
+                   f"或在 overrides 里传 curr_bed_type 后重试")
     job = {
         "job_id": job_id, "kind": "slice", "status": "failed",
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -350,6 +354,9 @@ def slice_summary(job: dict) -> dict:
     """给 MCP / CLI 的精简视图。"""
     s = job.get("settings") or {}
     st = job.get("stats") or {}
+    art = job.get("artifacts") or {}
+    rep = job.get("report") or {}
+    rv = rep.get("review") or {}
     return {
         "job_id": job.get("job_id"),
         "status": job.get("status"),
@@ -358,12 +365,21 @@ def slice_summary(job: dict) -> dict:
         "process": s.get("process_preset"),
         "filaments": s.get("filament_presets"),
         "plate": s.get("plate"),
-        "gcode_3mf": (job.get("artifacts") or {}).get("gcode_3mf"),
+        "gcode_3mf": art.get("gcode_3mf"),
         "predicted_time_s": st.get("predicted_time_s"),
         "predicted_time_text": _fmt_duration(st.get("predicted_time_s")),
         "weight_g": st.get("weight_g"),
         "filament_stats": st.get("filaments"),
         "error": job.get("error"),
+        # 0.2.0：检查卡 / 修正 / 警告 / AMS 槽位映射
+        "card_status": rep.get("status"),
+        "card_headline": rep.get("headline"),
+        "preview_png": art.get("preview_png"),
+        "card_html": art.get("card_html"),
+        "changes": [c.get("title") for c in (rep.get("changes") or job.get("changes") or [])],
+        "warnings": [w.get("title") for w in (rv.get("warnings") or [])],
+        "errors": [e.get("title") for e in (rv.get("errors") or [])],
+        "ams_mapping": rep.get("ams_mapping") or None,
     }
 
 

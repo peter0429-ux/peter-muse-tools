@@ -17,8 +17,11 @@ def report(cfg: dict) -> dict:
     checks: list[dict] = []
     hints: list[str] = []
 
-    def add(name: str, ok: bool, detail: str = "", hint: str = "") -> None:
-        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+    def add(name: str, ok: bool, detail: str = "", hint: str = "", optional: bool = False) -> None:
+        item = {"name": name, "ok": bool(ok), "detail": detail}
+        if optional:
+            item["optional"] = True
+        checks.append(item)
         if not ok and hint:
             hints.append(hint)
 
@@ -95,7 +98,17 @@ def report(cfg: dict) -> dict:
         "已生成" if cfg.get("server", {}).get("token") else "空",
         "运行 `bambu-muse token --new` 生成访问令牌")
 
-    ok = all(c["ok"] for c in checks)
+    # 拓竹 Wiki（可选：断网/被墙只影响自动查资料与卡片里的 Wiki 参考，不影响切片/起打）
+    from . import wiki as _wiki
+    if not _wiki.enabled(cfg):
+        add("wiki", True, "已关闭（wiki.enabled=false）", optional=True)
+    else:
+        wr = _wiki.ping(cfg)
+        add("wiki", wr["ok"], wr["detail"],
+            "云电脑访问不了 wiki.bambulab.com：切片/起打仍可用，只是卡片里没有 Wiki 参考；"
+            "需要时检查出网/代理，或设 wiki.enabled=false 关掉自动查询", optional=True)
+
+    ok = all(c["ok"] for c in checks if not c.get("optional"))
     return {
         "app": "bambu-muse",
         "version": __version__,

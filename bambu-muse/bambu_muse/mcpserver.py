@@ -23,6 +23,8 @@ from . import config as C
 from . import diagnose
 from . import jobs as J
 from . import slicer as S
+from . import wiki as WK
+from . import workflow as W
 from .presets import PresetError
 from .studio import locate
 
@@ -34,9 +36,15 @@ _SLICE_LOCK = threading.Lock()
 INSTRUCTIONS = (
     "bambu-muse：云电脑上的拓竹 3D 打印工具。切片由本机 Bambu Studio 命令行完成；"
     "派发/起打/状态/暂停走拓竹云（打印机保持云模式，Handy 照常可用，需要已安装云引擎）。"
-    "典型流程：1) bambu_slice 切片并看预计时间/耗材；2) 把切片结果交给云引擎做 preflight（bambu_engine_tools "
-    "查看引擎工具与参数，bambu_engine_call 调用）；3) 拿到 preview_id 后调用 bambu_print 并显式传 confirm=true 起打；"
-    "4) bambu_status 看进度。起打、暂停、继续、停止都必须带 confirm=true。"
+    "bambu_slice 是完整流程：先同步打印机实时状态（云引擎 get_status）核对 AMS 耗材与喷嘴是否和切片设置一致"
+    "（能自动改的会改并记入 changes；在线但对不上会拒绝切片并说明原因）→ 切片 → 自动检查（越界/空盘/悬垂/切片器警告）"
+    "并在可修正时自动重切 → 生成预览图、检查卡片 card.html、并实时查一遍拓竹 Wiki。"
+    "bambu_slice 的返回是一张给用户看的检查承诺：一定把预览图/卡片、预计时间、耗材、改了什么（changes）和警告（warnings）"
+    "如实转告用户，用户确认后才继续。流程：1) bambu_slice；2) 给用户看预览图与卡片并等确认；"
+    "3) bambu_preflight_print(job_id=...) 拿 preview_id（多色/指定槽位时带 report.ams_mapping 里的 ams_mapping）；"
+    "4) bambu_print(preview_id=..., confirm=true) 起打；5) bambu_status 看进度。"
+    "起打、暂停、继续、停止都必须带 confirm=true，且这些调用会自动附带 Wiki 建议（wiki 字段）。"
+    "需要查资料时用 bambu_wiki_search / bambu_wiki_read 读拓竹官方 wiki。"
 )
 
 
@@ -133,26 +141,32 @@ def t_slice(cfg: dict, args: dict) -> dict:
     t0 = time.time()
     with _SLICE_LOCK:
         try:
-            job = S.slice_model(
+            job = W.slice_with_review(
                 cfg, model_path=model_path, printer=args.get("printer"),
                 process=args.get("process"), filaments=args.get("filaments") or None,
                 plate=int(args.get("plate") or 1),
                 arrange=bool(args.get("arrange", True)),
                 orient=bool(args.get("orient", False)),
                 overrides=args.get("overrides") or None,
+                auto_fix=bool(args.get("auto_fix", True)),
+                sync_enabled=bool(args.get("sync", True)),
+                wiki_enabled=bool(args.get("wiki", True)),
+                ams_slot=args.get("ams_slot"), ams_mapping=args.get("ams_mapping") or None,
             )
         except (PresetError, S.SliceError) as exc:
             raise ToolError(str(exc)) from exc
-    summ = S.slice_summary(job)
-    jdir = C.jobs_dir(cfg) / job["job_id"]
-    summ.update({
-        "job_dir": str(jdir),
-        "abs_gcode_3mf": str(jdir / job["artifacts"]["gcode_3mf"]),
-        "elapsed_s": round(time.time() - t0, 1),
-        "next": "切片完成。下一步：用云引擎做 preflight（bambu_engine_tools 看参数，bambu_engine_call 调 preflight_print），"
-                "拿到 preview_id 后调用 bambu_print 并带 confirm=true 才会真正起打。",
-    })
-    return summ
+    out = W.result_view(cfg, job)
+    out["elapsed_s"] = round(time.time() - t0, 1)
+    # 返回：文字（结构化数据 + markdown 摘要）+ 预览图（PNG，base64）给用户直接看
+    content: list[dict] = [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1, default=str)}]
+    pv = Path(out.get("abs_preview_png") or "")
+    if out.get("abs_preview_png") and pv.is_file():
+        try:
+            content.append({"type": "image", "data": base64.b64encode(pv.read_bytes()).decode("ascii"),
+                            "mimeType": "image/png"})
+        except OSError:
+            pass
+    return {"__content__": content, "structured": out}
 
 
 def t_jobs(cfg: dict, args: dict) -> dict:
@@ -165,11 +179,7 @@ def t_job(cfg: dict, args: dict) -> dict:
     job = J.load(cfg, str(args.get("job_id") or ""))
     if not job:
         raise ToolError(f"找不到 job：{args.get('job_id')!r}")
-    jdir = C.jobs_dir(cfg) / job["job_id"]
-    out = dict(job)
-    if job.get("artifacts", {}).get("gcode_3mf"):
-        out["abs_gcode_3mf"] = str(jdir / job["artifacts"]["gcode_3mf"])
-    return out
+    return W.enrich_job_view(cfg, job)
 
 
 def _engine_result(raw: dict) -> dict:
@@ -201,11 +211,47 @@ def _need_confirm(args: dict) -> None:
         raise ToolError("这是不可逆的打印机动作，必须显式传 confirm=true 才会执行；请先向用户确认。")
 
 
+def _printer_model(cfg: dict, printer_key) -> str:
+    printers = cfg.get("printers") or {}
+    key = printer_key if printer_key in printers else (
+        cfg.get("default_printer") if cfg.get("default_printer") in printers else next(iter(printers), None))
+    return str((printers.get(key) or {}).get("model") or "") if key else ""
+
+
+def _wiki_ref(cfg: dict, action: str, *, printer=None, material: str = "") -> dict | None:
+    """调一次 wiki（实时搜索 + 读页）。wiki 关闭/失败都只返回 ok=False，绝不抛错、不拦主流程。"""
+    if not action:
+        return None
+    try:
+        adv = WK.advice(cfg, action, model=_printer_model(cfg, printer), material=material)
+    except Exception as exc:  # noqa: BLE001
+        adv = {"ok": False, "action": action, "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "queries": [], "pages": [], "tips": [], "reason": f"wiki 查询异常：{exc}"}
+    return {k: adv.get(k) for k in ("ok", "action", "checked_at", "queries", "pages", "tips", "reason")}
+
+
+def _attach_wiki(cfg: dict, out, action: str, *, printer=None, material: str = ""):
+    if isinstance(out, dict) and "__content__" not in out:
+        ref = _wiki_ref(cfg, action, printer=printer, material=material)
+        if ref is not None:
+            out["wiki"] = ref
+    return out
+
+
+# 引擎工具 → wiki 动作（bambu_engine_call 透传时也自动查一遍）
+_ENGINE_WIKI_ACTION = {
+    "print_file": "print", "start_print": "print", "start_prints": "print",
+    "preflight_print": "preflight", "prepare_reprint": "preflight", "slice_for_print": "slice",
+    "get_status": "status", "watch_print": "status",
+    "pause_print": "control", "resume_print": "control", "stop_print": "control",
+}
+
+
 def t_status(cfg: dict, args: dict) -> dict:
     a = {}
     if args.get("printer"):
         a["printer"] = args["printer"]
-    return _engine_call(cfg, "get_status", a)
+    return _attach_wiki(cfg, _engine_call(cfg, "get_status", a), "status", printer=args.get("printer"))
 
 
 def t_preflight(cfg: dict, args: dict) -> dict:
@@ -214,15 +260,27 @@ def t_preflight(cfg: dict, args: dict) -> dict:
         if k in ("job_id", "arguments") or v is None:
             continue
         eng_args.setdefault(k, v)
+    material = ""
     if args.get("job_id"):
         job = J.load(cfg, str(args["job_id"]))
         if not job or job.get("status") != "sliced":
             raise ToolError(f"job {args['job_id']!r} 不存在或未切片成功")
         eng_args.setdefault("file", str(C.jobs_dir(cfg) / job["job_id"] / job["artifacts"]["gcode_3mf"]))
-    return _engine_call(cfg, "preflight_print", eng_args)
+        # 切片时若已核对出 AMS 槽位映射，默认带上（多色/指定槽位时不用重复猜）
+        mapping = ((job.get("report") or {}).get("ams_mapping") or {})
+        if mapping and "ams_slot" not in eng_args and "ams_mapping" not in eng_args:
+            if len(mapping) == 1 and mapping.get("1") is not None:
+                eng_args["ams_slot"] = int(mapping["1"])
+            elif len(mapping) > 1:
+                eng_args["ams_mapping"] = {str(k): int(v) for k, v in mapping.items()}
+        names = (job.get("settings") or {}).get("filament_presets") or []
+        if names:
+            material = str(names[0]).split(" @")[0].split()[-1] if " " in str(names[0]) else ""
+    out = _engine_call(cfg, "preflight_print", eng_args)
+    return _attach_wiki(cfg, out, "preflight", printer=args.get("printer") or eng_args.get("printer"), material=material)
 
 
-def _confirm_action(cfg: dict, args: dict, tool: str) -> dict:
+def _confirm_action(cfg: dict, args: dict, tool: str, wiki_action: str = "") -> dict:
     _need_confirm(args)
     eng_args = dict(args.get("arguments") or {})
     for k, v in args.items():
@@ -231,23 +289,24 @@ def _confirm_action(cfg: dict, args: dict, tool: str) -> dict:
         eng_args.setdefault(k, v)
     if args.get("preview_id"):
         eng_args["preview_id"] = args["preview_id"]
-    return _engine_call(cfg, tool, eng_args)
+    out = _engine_call(cfg, tool, eng_args)
+    return _attach_wiki(cfg, out, wiki_action, printer=eng_args.get("printer")) if wiki_action else out
 
 
 def t_print(cfg: dict, args: dict) -> dict:
-    return _confirm_action(cfg, args, "print_file")
+    return _confirm_action(cfg, args, "print_file", "print")
 
 
 def t_pause(cfg: dict, args: dict) -> dict:
-    return _confirm_action(cfg, args, "pause_print")
+    return _confirm_action(cfg, args, "pause_print", "control")
 
 
 def t_resume(cfg: dict, args: dict) -> dict:
-    return _confirm_action(cfg, args, "resume_print")
+    return _confirm_action(cfg, args, "resume_print", "control")
 
 
 def t_stop(cfg: dict, args: dict) -> dict:
-    return _confirm_action(cfg, args, "stop_print")
+    return _confirm_action(cfg, args, "stop_print", "control")
 
 
 def t_engine_tools(cfg: dict, args: dict) -> dict:
@@ -269,7 +328,34 @@ def t_engine_call(cfg: dict, args: dict) -> dict:
         raise ToolError("缺少 tool（先用 bambu_engine_tools 看有哪些）")
     if tool in cloud.DANGEROUS_TOOLS and args.get("confirm") is not True:
         raise ToolError(f"{tool} 是打印机控制/不可逆动作，必须显式传 confirm=true 才会执行。")
-    return _engine_call(cfg, tool, args.get("arguments") or {})
+    eng_args = args.get("arguments") or {}
+    out = _engine_call(cfg, tool, eng_args)
+    action = _ENGINE_WIKI_ACTION.get(tool, "")
+    if action:
+        _attach_wiki(cfg, out, action, printer=eng_args.get("printer") if isinstance(eng_args, dict) else None)
+    return out
+
+
+def t_wiki_search(cfg: dict, args: dict) -> dict:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        raise ToolError("缺少 query（要搜的关键词，如 'X2D 首次打印' 或 'PLA 打印指南'）")
+    try:
+        limit = max(1, min(int(args.get("limit") or 6), 15))
+    except (TypeError, ValueError):
+        limit = 6
+    return WK.search(cfg, query, lang=args.get("lang"), limit=limit)
+
+
+def t_wiki_read(cfg: dict, args: dict) -> dict:
+    target = str(args.get("path_or_url") or "").strip()
+    if not target:
+        raise ToolError("缺少 path_or_url（wiki 相对路径如 x2d/manual/first-print，或 https://wiki.bambulab.com/... 链接）")
+    try:
+        max_chars = max(500, min(int(args.get("max_chars") or 8000), 40000))
+    except (TypeError, ValueError):
+        max_chars = 8000
+    return WK.read_page(cfg, target, lang=args.get("lang"), max_chars=max_chars)
 
 
 # --------------------------------------------------------------------------- #
@@ -311,8 +397,13 @@ TOOLS: list[dict] = [
         "plate": P("integer", "要切的盘号，默认 1"),
         "arrange": P("boolean", "自动排盘，默认 true"),
         "orient": P("boolean", "自动定向，默认 false（保持模型原朝向）"),
-        "overrides": P("object", "工艺参数覆盖，如 {\"sparse_infill_density\":\"15%\",\"enable_support\":true}")}),
-     "description": "调用本机 Bambu Studio 无头切片：模型 → .gcode.3mf。返回 job_id、预计时间、耗材克数、产物路径。只切片，不碰打印机。"},
+        "overrides": P("object", "工艺参数覆盖，如 {\"sparse_infill_density\":\"15%\",\"enable_support\":true}"),
+        "ams_slot": P("integer", "指定耗材 1 用哪个 AMS 槽位（0=A1…15=D4）；不传则按 AMS 实测自动匹配"),
+        "ams_mapping": P("object", "多色：指定每个耗材（1 基）用哪个 AMS 槽位，如 {\"1\":0,\"2\":3}"),
+        "auto_fix": P("boolean", "允许自动修正（按 AMS 实际材料切换耗材预设、越界时自动排盘重切），默认 true"),
+        "sync": P("boolean", "切片前先同步打印机状态并核对 AMS 耗材/喷嘴，默认 true"),
+        "wiki": P("boolean", "切片后实时查一遍拓竹 Wiki 并附在卡片里，默认 true")}),
+     "description": "完整切片流程：同步打印机实时状态核对 AMS 耗材/喷嘴（不一致且可自动修正会记录并在返回里说明，在线但对不上会拒绝切片）→ Bambu Studio 无头切片 → 自动检查（越界/空盘/悬垂无支撑/切片器警告，可修正自动重切）→ 生成预览图与 HTML 检查卡片并实时查 Wiki。返回结构化检查报告、changes（改了什么）、warnings/errors、ams_mapping、预览图（PNG）与卡片路径。只切片，不碰打印机。"},
     {"name": "bambu_jobs", "handler": t_jobs, "inputSchema": _schema({
         "limit": P("integer", "最多返回条数，默认 20")}),
      "description": "列出最近的切片/打印任务。"},
@@ -321,12 +412,12 @@ TOOLS: list[dict] = [
      "description": "查看单个任务的完整记录（输入、预设、统计、产物路径）。"},
     {"name": "bambu_status", "handler": t_status, "inputSchema": _schema({
         "printer": P("string", "引擎里的打印机标识（add_printer 时的 id）；只有一台时可省略")}),
-     "description": "实时打印状态：进度、层、剩余时间、喷嘴/热床温度、AMS 耗材、错误码（走云引擎 get_status）。"},
+     "description": "实时打印状态：进度、层、剩余时间、喷嘴/热床温度、AMS 耗材、错误码（走云引擎 get_status）。自动附带对应机型的 wiki 排查页。"},
     {"name": "bambu_preflight_print", "handler": t_preflight, "inputSchema": _schema({
         "job_id": P("string", "把该任务的 .gcode.3mf 作为待打印文件传给引擎"),
         "printer": P("string", "打印机标识"),
         "arguments": P("object", "原样透传给引擎 preflight_print 的参数（参数名以 bambu_engine_tools 为准）")}, extra=True),
-     "description": "打印前检查（耗材匹配、AMS 槽位、用量），返回一次性 preview_id；不上传、不起打。"},
+     "description": "打印前检查（耗材匹配、AMS 槽位、用量），返回一次性 preview_id；不上传、不起打。传 job_id 时会自动带上切片时核对出的 ams_slot / ams_mapping；附带 wiki 提醒。"},
     {"name": "bambu_print", "handler": t_print, "inputSchema": _schema({
         "confirm": P("boolean", "必须显式 true 才会起打"),
         "preview_id": P("string", "bambu_preflight_print 返回的 preview_id"),
@@ -335,7 +426,7 @@ TOOLS: list[dict] = [
         "ams_slot": P("integer", "单色：AMS 槽位 0=A1 … 15=D4"),
         "ams_mapping": P("object", "多色：{项目耗材编号: AMS 槽位}，必须与 preflight 一致"),
         "arguments": P("object", "其它透传给引擎 print_file 的参数")}, ["confirm"]),
-     "description": "通过拓竹云起打已 preflight 的切片文件（走引擎 print_file）。必须 confirm=true。返回 print_outcome。"},
+     "description": "通过拓竹云起打已 preflight 的切片文件（走引擎 print_file）。必须 confirm=true。返回 print_outcome，并附带起打前该看的 wiki 提醒。"},
     {"name": "bambu_pause", "handler": t_pause, "inputSchema": _schema({
         "confirm": P("boolean", "必须显式 true"), "printer": P("string", "打印机标识"),
         "arguments": P("object", "透传参数")}, ["confirm"]),
@@ -354,7 +445,17 @@ TOOLS: list[dict] = [
         "tool": P("string", "引擎工具名"),
         "arguments": P("object", "引擎工具参数（照抄 bambu_engine_tools 的 inputSchema）"),
         "confirm": P("boolean", "调用 print_file/pause_print/resume_print/stop_print 等控制类工具时必须 true")}, ["tool"]),
-     "description": "直接调用云引擎的任意工具（高级/兜底用）。控制类工具必须 confirm=true。"},
+     "description": "直接调用云引擎的任意工具（高级/兜底用）。控制类工具必须 confirm=true。起打/预检/状态/控制类工具会自动附带 wiki 建议。"},
+    {"name": "bambu_wiki_search", "handler": t_wiki_search, "inputSchema": _schema({
+        "query": P("string", "搜索关键词（中英文都行），如 'X2D 首次打印'、'PLA 打印指南'、'AMS 换料'"),
+        "lang": P("string", "优先语言：zh（默认）/ en", enum=["zh", "en"]),
+        "limit": P("integer", "最多返回条数，默认 6")}, ["query"]),
+     "description": "搜索拓竹官方 Wiki（wiki.bambulab.com），实时返回标题、链接、摘要。用来回答打印设置、耗材、故障等问题。"},
+    {"name": "bambu_wiki_read", "handler": t_wiki_read, "inputSchema": _schema({
+        "path_or_url": P("string", "wiki 相对路径（如 x2d/manual/first-print）或完整 https://wiki.bambulab.com/... 链接"),
+        "lang": P("string", "相对路径没带语言时用：zh（默认）/ en", enum=["zh", "en"]),
+        "max_chars": P("integer", "正文最多返回多少字符，默认 8000")}, ["path_or_url"]),
+     "description": "读取一篇拓竹 Wiki 文章的正文（纯文本，带本地缓存）。配合 bambu_wiki_search 使用。"},
 ]
 TOOL_INDEX = {t["name"]: t for t in TOOLS}
 

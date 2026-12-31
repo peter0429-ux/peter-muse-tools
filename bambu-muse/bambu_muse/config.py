@@ -39,6 +39,12 @@ DEFAULTS = {
         "x2d": {
             "label": "拓竹 X2D（双喷嘴）",
             "model": "X2D",
+            # 云引擎里 add_printer 时的 id；留空 = 和这里的 key 相同
+            "engine_id": "",
+            # 你实际用的打印板（切片参数 curr_bed_type）。留空 = Studio 默认冷板，
+            # 这时 PETG/ABS 等会报 "Filaments are not compatible with the plate type"。
+            # 常见值：Textured PEI Plate / High Temp Plate / Cool Plate SuperTack
+            "plate_type": "",
             "machine_preset": "Bambu Lab X2D 0.4 nozzle",
             "process_preset": "0.20mm Standard @BBL X2D",
             "filament_preset": "Bambu PLA Basic @BBL X2D 0.4 nozzle",
@@ -46,10 +52,25 @@ DEFAULTS = {
         "a1": {
             "label": "拓竹 A1",
             "model": "A1",
+            "engine_id": "",
+            "plate_type": "",
             "machine_preset": "Bambu Lab A1 0.4 nozzle",
             "process_preset": "0.20mm Standard @BBL A1",
             "filament_preset": "Bambu PLA Basic @BBL A1",
         },
+    },
+    # 切片前同步打印机状态（云引擎 get_status）并按 AMS 实际耗材核对
+    "printer_sync": {
+        "enabled": True,
+        "engine_timeout_s": 25,
+    },
+    # 拓竹官方 wiki（wiki.bambulab.com）：切片/预检/起打/控制/状态时自动查一遍
+    "wiki": {
+        "enabled": True,
+        "lang": "zh",
+        "timeout_s": 10,
+        "cache_days": 7,
+        "max_pages": 2,
     },
 }
 

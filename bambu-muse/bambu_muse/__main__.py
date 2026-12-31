@@ -14,6 +14,8 @@ from . import diagnose
 from . import jobs as J
 from . import mcpserver
 from . import slicer as S
+from . import wiki as WK
+from . import workflow as W
 from .presets import PresetError, PresetLibrary
 from .studio import locate
 
@@ -38,7 +40,10 @@ def cmd_doctor(args) -> int:
     print(f"打印服务：http://{rep['server']['host']}:{rep['server']['port']}/mcp   打印机：{', '.join(rep['printers']) or '无'}")
     print("-" * 60)
     for c in rep["checks"]:
-        mark = "OK  " if c["ok"] else "FAIL"
+        if c.get("optional"):
+            mark = "OK  " if c["ok"] else "WARN"
+        else:
+            mark = "OK  " if c["ok"] else "FAIL"
         print(f"[{mark}] {c['name']:<18} {c['detail']}")
     if rep["hints"]:
         print("-" * 60)
@@ -81,24 +86,72 @@ def cmd_slice(args) -> int:
         k, v = item.split("=", 1)
         overrides[k.strip()] = v
     try:
-        job = S.slice_model(cfg, model_path=args.model, printer=args.printer, process=args.process,
-                            filaments=args.filament or None, plate=args.plate,
-                            arrange=not args.no_arrange, orient=args.orient, overrides=overrides or None)
+        job = W.slice_with_review(
+            cfg, model_path=args.model, printer=args.printer, process=args.process,
+            filaments=args.filament or None, plate=args.plate,
+            arrange=not args.no_arrange, orient=args.orient, overrides=overrides or None,
+            auto_fix=not args.no_auto_fix, sync_enabled=not args.no_sync, wiki_enabled=not args.no_wiki,
+            ams_slot=args.ams_slot)
     except (PresetError, S.SliceError, FileNotFoundError, RuntimeError) as exc:
         print(f"切片失败：{exc}", file=sys.stderr)
         return 1
-    summ = S.slice_summary(job)
-    jdir = C.jobs_dir(cfg) / job["job_id"]
-    summ["job_dir"] = str(jdir)
-    summ["abs_gcode_3mf"] = str(jdir / job["artifacts"]["gcode_3mf"])
+    view = W.result_view(cfg, job)
     if args.json:
-        _print_json(summ)
+        _print_json(view)
         return 0
-    print(f"切片完成 ✔  job {summ['job_id']}")
-    print(f"  打印机    {summ['printer']}   工艺 {summ['process']}")
-    print(f"  耗材      {', '.join(summ['filaments'] or [])}")
-    print(f"  预计时间  {summ['predicted_time_text']}（{summ['predicted_time_s']} 秒）   耗材 {summ['weight_g']} g")
-    print(f"  产物      {summ['abs_gcode_3mf']}")
+    rep = view["report"]
+    label = {"ok": "检查通过", "warning": "有警告", "error": "需要处理"}.get(rep.get("status"), "—")
+    print(f"切片完成 [{label}]  job {view['job_id']}")
+    print(f"  打印机    {view['printer']}   工艺 {view['process']}")
+    print(f"  耗材      {', '.join(view['filaments'] or [])}")
+    print(f"  预计时间  {view['predicted_time_text']}（{view['predicted_time_s']} 秒）   耗材 {view['weight_g']} g")
+    print(f"  产物      {view['abs_gcode_3mf']}")
+    if view.get("abs_preview_png"):
+        print(f"  预览图    {view['abs_preview_png']}")
+    if view.get("abs_card_html"):
+        print(f"  检查卡片  {view['abs_card_html']}")
+    if rep.get("changes"):
+        print("  自动修正：")
+        for c in rep["changes"]:
+            swap = f"（{c.get('from')} → {c.get('to')}）" if c.get("from") is not None or c.get("to") is not None else ""
+            print(f"    - {c.get('title')}{swap}：{c.get('why')}")
+    rv = rep.get("review") or {}
+    for e in rv.get("errors") or []:
+        print(f"  [错误] {e.get('title')}：{e.get('detail')}")
+    for w in rv.get("warnings") or []:
+        print(f"  [警告] {w.get('title')}：{w.get('detail')}")
+    wk = rep.get("wiki") or {}
+    if wk.get("ok"):
+        print("  Wiki：")
+        for pg in wk.get("pages") or []:
+            print(f"    - {pg.get('title')}  {pg.get('url')}")
+    else:
+        print(f"  Wiki：未查到（{wk.get('reason')}）")
+    return 0
+
+
+def cmd_wiki(args) -> int:
+    cfg = _cfg(args)
+    if args.wiki_cmd == "search":
+        res = WK.search(cfg, args.query, lang=args.lang, limit=args.limit)
+        if args.json:
+            _print_json(res)
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"搜索失败：{res.get('reason')}", file=sys.stderr)
+            return 1
+        for r in res.get("results") or []:
+            print(f"- [{r['locale']}] {r['title']}\n    {r['url']}\n    {r.get('description', '')[:120]}")
+        return 0
+    pg = WK.read_page(cfg, args.target, lang=args.lang, max_chars=args.max_chars)
+    if args.json:
+        _print_json(pg)
+        return 0 if pg.get("ok") else 1
+    if not pg.get("ok"):
+        print(f"读取失败：{pg.get('reason')}", file=sys.stderr)
+        return 1
+    print(f"# {pg.get('title')}\n{pg.get('url')}（更新于 {pg.get('updated_at') or '?'}）\n")
+    print(pg.get("text") or "")
     return 0
 
 
@@ -172,7 +225,8 @@ def cmd_jobs(args) -> int:
         return 0
     for j in jobs:
         s = S.slice_summary(j)
-        print(f"{s['job_id']}  {s['status']:<7} {s['printer']:<4} {s['model'] or '':<24} {s['predicted_time_text']:<10} {s['weight_g']}g")
+        card_st = s.get("card_status") or "—"
+        print(f"{s['job_id']}  {s['status']:<10} {card_st:<7} {s['printer']:<4} {s['model'] or '':<24} {s['predicted_time_text']:<10} {s['weight_g']}g")
     return 0
 
 
@@ -203,8 +257,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-arrange", action="store_true")
     sp.add_argument("--orient", action="store_true")
     sp.add_argument("--override", action="append", help="工艺参数覆盖 key=value，可重复")
+    sp.add_argument("--ams-slot", type=int, default=None, help="指定耗材 1 的 AMS 槽位（0=A1…15=D4）")
+    sp.add_argument("--no-auto-fix", action="store_true", help="关闭自动修正（不按 AMS 换预设、不自动排盘重切）")
+    sp.add_argument("--no-sync", action="store_true", help="跳过切片前的打印机同步核对")
+    sp.add_argument("--no-wiki", action="store_true", help="跳过自动查拓竹 Wiki")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_slice)
+
+    sp = sub.add_parser("wiki", help="查拓竹官方 Wiki（wiki.bambulab.com）")
+    wsub = sp.add_subparsers(dest="wiki_cmd", required=True)
+    w1 = wsub.add_parser("search", help="搜索")
+    w1.add_argument("query")
+    w1.add_argument("--lang", choices=["zh", "en"], default=None)
+    w1.add_argument("--limit", type=int, default=6)
+    w1.add_argument("--json", action="store_true")
+    w1.set_defaults(func=cmd_wiki)
+    w2 = wsub.add_parser("read", help="读一篇文章（相对路径或完整 URL）")
+    w2.add_argument("target")
+    w2.add_argument("--lang", choices=["zh", "en"], default=None)
+    w2.add_argument("--max-chars", type=int, default=8000)
+    w2.add_argument("--json", action="store_true")
+    w2.set_defaults(func=cmd_wiki)
 
     sp = sub.add_parser("jobs", help="查看任务列表")
     sp.add_argument("--limit", type=int, default=20)
