@@ -35,32 +35,38 @@ def _next_step_text(job: dict) -> str:
     rep = job.get("report") or {}
     status = rep.get("status")
     mapping = {str(k): int(v) for k, v in (rep.get("ams_mapping") or {}).items()}
-    head = ("把预览图和卡片（abs_card_html）交给用户检查确认：说明预计时间、耗材、自动修正（changes）与警告（warnings）。"
-            "用户确认后先调 bambu_preflight_print(job_id=..., plate=...) 拿 preview_id")
     if status == "error":
-        return ("切片已生成文件，但审查发现无法自动修正的错误：先向用户说明 report.review.errors 里的问题与建议，"
-                "不要起打；修好模型/参数后重新调用 bambu_slice。")
+        return "请向用户说明 report.review.errors 里的问题。修正后重新切片，本次任务不能预检或起打。"
+    all_plates = (job.get("settings") or {}).get("plate") == 0
+    plate_hint = "全盘统计包含所有盘，须单独确认要打印的盘号。" if all_plates else ""
+    options = ", plate=..." if all_plates else ""
     if any(sync.is_external(v) for v in mapping.values()):
-        return (head + f"；本次耗材映射 ams_mapping={mapping} 含外挂料盘（254/255），云引擎的 ams_slot 只接受 0–15，"
-                f"起打全程用 ams_mapping 传槽位：bambu_preflight_print(job_id=..., ams_mapping={mapping}) 拿 preview_id，"
-                f"再 bambu_print(job_id=..., preview_id=..., ams_mapping={mapping}, confirm=true) 才会真正起打"
-                "（job_id 用于自动带上该任务的 .gcode.3mf，不能省略）。")
-    map_hint = f"；槽位映射 ams_mapping={mapping}" if mapping else ""
-    return head + map_hint + "，再调 bambu_print(job_id=..., preview_id=..., confirm=true) 才会真正起打（job_id 用于自动带上 .gcode.3mf）。"
+        options += f", ams_mapping={mapping}"
+    return ("向用户展示预览图和卡片，说明时间、耗材、自动修正与警告。" + plate_hint +
+            f"用户确认后调 bambu_preflight_print(job_id=...{options})。"
+            "预检成功后再调 bambu_print(job_id=..., preview_id=..., confirm=true)，服务会带入预检选项。"
+            "起打超时或结果未知时先用 bambu_status 核实，不要重发。")
 
 
-def _check_slot_values(ams_slot, ams_mapping) -> None:
+def _check_slot_values(ams_slot, ams_mapping, filament_count: int) -> None:
     """显式槽位只能是 AMS 0–15 或外挂料盘 254/255，错了立刻给明确提示。"""
     values = []
     if ams_slot is not None:
         values.append(("ams_slot", ams_slot))
-    if isinstance(ams_mapping, dict):
-        values += [(f"ams_mapping[{k}]", v) for k, v in ams_mapping.items()]
+    if ams_mapping is not None:
+        if not isinstance(ams_mapping, dict):
+            raise S.SliceError("ams_mapping 必须是耗材编号到槽位的映射。")
+        valid = {str(i + 1) for i in range(filament_count)}
+        for key, value in ams_mapping.items():
+            if str(key) not in valid:
+                raise S.SliceError(f"ams_mapping[{key}] 的耗材编号无效，应为 1 到 {filament_count}。")
+            if str(key) == "1" and ams_slot is not None and str(ams_slot) != str(value):
+                raise S.SliceError("ams_slot 与 ams_mapping 为耗材 1 指定了不同槽位。")
+            values.append((f"ams_mapping[{key}]", value))
     for where, raw in values:
-        try:
-            v = int(raw)
-        except (TypeError, ValueError):
+        if type(raw) is not int and not (isinstance(raw, str) and raw.strip().isdecimal()):
             raise S.SliceError(f"{where}={raw!r} 不是整数槽位号；AMS 用 0–15（0=A1…15=D4），外挂料盘用 254（单喷嘴/左）或 255（双喷嘴右）")
+        v = int(raw)
         if 0 <= v <= 15 or v in sync.EXTERNAL_IDS:
             continue
         raise S.SliceError(
@@ -93,7 +99,7 @@ def slice_with_review(
     src = Path(model_path).expanduser()
     if not src.is_file():
         raise S.SliceError(f"模型文件不存在：{src}")
-    _check_slot_values(ams_slot, ams_mapping)
+    _check_slot_values(ams_slot, ams_mapping, len(filaments) if filaments else 1)
     # 外挂料盘是否参与自动匹配（printers.<key>.external_spool: auto=参与 / off=只用 AMS）
     use_external = str(pconf.get("external_spool", "auto") or "auto").strip().lower() not in (
         "off", "false", "0", "no", "none", "disabled")
@@ -119,28 +125,27 @@ def slice_with_review(
     machine_overrides: dict = {}
     eff_machine_cfg = machine_cfg
 
-    def _alignment_change(plan: dict) -> dict:
-        flows = plan.get("flows") or []
+    def _alignment_change(overrides: dict) -> dict:
+        flows = overrides.get("nozzle_volume_type") or []
         names = [f"{'左' if i == 0 else '右'}喷嘴{flow_label(f)}" for i, f in enumerate(flows[:2])]
         ex_txt = "、".join(
-            f"耗材 {e['filament']}→{'左' if e['extruder'] == 1 else '右'}喷嘴"
-            for e in (plan.get("extruders") or []) if e.get("slot") is not None)
+            f"耗材 {i}→{'左' if ex == '1' else '右'}喷嘴"
+            for i, ex in enumerate(overrides.get("filament_map") or [], start=1))
         parts = []
-        if plan.get("nozzle_volume_type"):
+        if names:
             parts.append("喷嘴流量 " + " / ".join(names))
-        if "filament_map" in (plan.get("overrides") or {}) and ex_txt:
+        if ex_txt:
             parts.append("耗材分配 " + ex_txt)
         to_txt = "；".join(parts) or "与打印机一致"
         which = " / ".join(k for k in ("nozzle_volume_type", "filament_map")
-                           if k in (plan.get("overrides") or {})) or "机型参数"
+                           if k in overrides) or "机型参数"
         return {
             "kind": "nozzle_align",
             "title": "已按打印机实际喷嘴/挤出机对齐切片设置",
             "from": "机型预设默认喷嘴流量与耗材分配",
             "to": to_txt,
-            "why": ("打印机上报的喷嘴流量类型或耗材所在喷嘴与机型预设不一致，直接切起打会被打印机暂停"
-                    "（05FE_803C：喷嘴设置与切片文件不一致）。已把 " + which +
-                    f" 写进本次切片：{to_txt}。"),
+            "why": ("打印机的喷嘴流量或耗材分配与机型预设不一致，可能导致打印暂停（05FE_803C）或无法供料。"
+                    f"已把 {which} 写进本次切片，{to_txt}。"),
         }
 
     # ------------------------------------------------------------------ #
@@ -155,6 +160,10 @@ def slice_with_review(
             sync.attach_brands(snap, lib, model=str(pconf.get("model") or ""))
             comp = sync.compare(snap, fil_names=fil_names, fil_cfgs=fil_cfgs, machine_cfg=eff_machine_cfg,
                                 ams_slot=ams_slot, ams_mapping=ams_mapping, use_external=use_external)
+            # external_spool=off 只影响自动选料。指定槽位时保留全部实测槽位，包括 AMS 的 0 号槽。
+            by_slot = {t["slot"]: t for t in sync.loaded_spools(snap)}
+            loaded = [t for t in by_slot.values() if use_external or not t.get("external")]
+            mats = sorted({t["material"] for t in loaded if t.get("material")})
             for _round in range(2):
                 if not (comp.get("mismatches") and auto_fix):
                     break
@@ -162,10 +171,6 @@ def slice_with_review(
                 # a) 能自动修正的：打印机上只有一种材料（AMS / 外挂料盘合计）、且本机有对应预设 → 换耗材预设
                 new_names = list(fil_names)
                 new_cfgs = list(fil_cfgs)
-                loaded = sync.loaded_spools(snap)
-                if not use_external:
-                    loaded = [t for t in loaded if not t.get("external")]
-                mats = sorted({t["material"] for t in loaded if t.get("material")})
                 for mm in comp.get("mismatches") or []:
                     kind = mm.get("kind")
                     if kind not in ("filament_missing", "filament_id_mismatch", "material_mismatch"):
@@ -181,9 +186,7 @@ def slice_with_review(
                         want_mat = mats[0]
                     else:
                         # 显式槽位材料不符 / 型号品牌不符：都以该槽位为准，不换到别的 AMS 槽位。
-                        slot = mm.get("slot")
-                        tray = next((t for t in loaded
-                                     if slot is not None and int(t.get("slot") or -1) == int(slot)), {})
+                        tray = by_slot.get(mm.get("slot"))
                         if not tray:
                             continue
                         same = [tray]
@@ -241,11 +244,6 @@ def slice_with_review(
                         eff_machine_cfg = S._apply_overrides(eff_machine_cfg, plan["overrides"])
                         if eff_machine_cfg != before:
                             machine_overrides.update(plan["overrides"])
-                            change = _alignment_change(plan)
-                            if changes and changes[-1].get("kind") == "nozzle_align":
-                                changes[-1] = change      # 同一轮 auto_fix 内合并多次对齐
-                            else:
-                                changes.append(change)
                             changed = True
                 if not changed:
                     break
@@ -266,7 +264,7 @@ def slice_with_review(
                                 ck["filament_id_match"] = None
                                 ck["actual_brand_note"] = found.get("reason") or ""
                             sync_warn_findings.append({
-                                "id": "filament_id_unverified", "source": "sync",
+                                "id": "filament_id_unverified", "source": "sync", "filament": i,
                                 "title": f"耗材 {i} 的品牌/型号无法核对（本机没有对应预设）",
                                 "detail": ((found.get("reason") or "本机没有该型号预设") +
                                            f"。槽位上是 {mm.get('actual_brand') or '未知品牌'}（filament_id {mm.get('actual')}）；"
@@ -297,6 +295,18 @@ def slice_with_review(
                                        f"两者无法确认同一型号。已按材料/子类型匹配的预设继续切片，"
                                        f"如需严格一致，请在 Studio 核对或新建该耗材预设后重切。")})
             ams_map = comp.get("ams_mapping") or {}
+            if machine_overrides:
+                # 两轮修正合并展示。仅把已匹配的默认方向固定为 Manual 时不报喷嘴不符。
+                changes.append(_alignment_change(machine_overrides))
+            checks = comp.get("filament_checks") or []
+            if (auto_fix and comp.get("ok") and checks and len(checks) == len(fil_names) == len(ams_map)
+                    and all(c.get("nozzle_side") in ("left", "right") and c.get("extruder") in (1, 2)
+                            and c.get("slot") is not None for c in checks)):
+                # 默认方向一致也需写出完整映射，否则 Studio 可能在盘级重新分配，且产物缺少核对依据。
+                manual = {"filament_map": [str(c["extruder"]) for c in checks], "filament_map_mode": "Manual"}
+                if any(eff_machine_cfg.get(k) != v for k, v in manual.items()):
+                    machine_overrides.update(manual)
+                    eff_machine_cfg = S._apply_overrides(eff_machine_cfg, manual)
             sync_report = sync.summarize_for_job(snap, comp)
             if machine_overrides:
                 sync_report["machine_overrides"] = dict(machine_overrides)
@@ -337,7 +347,7 @@ def slice_with_review(
         job = S.slice_model(cfg, model_path=src, printer=printer_key, process=process_name,
                             filaments=fil_names, plate=int(plate), arrange=arr, orient=bool(orient),
                             overrides=eff_overrides or None,
-                            machine_overrides=machine_overrides or None, job_prefix="slice")
+                            machine_overrides=machine_overrides or None, job_prefix="slice", review_pending=True)
         jdir = jobs_mod.job_dir(cfg, job["job_id"])
         if prev_job_id:
             old = jobs_mod.load(cfg, prev_job_id)
@@ -366,7 +376,9 @@ def slice_with_review(
     # 3) 预览图 + Wiki + 卡片
     # ------------------------------------------------------------------ #
     extra_findings: list[dict] = []
-    preview_path = review.extract_preview(jdir / job["artifacts"]["gcode_3mf"], int(plate), jdir)
+    plate_ids = (rev.get("stats") or {}).get("plate_ids") or []
+    preview_plate = int(plate) or (plate_ids[0] if plate_ids else 0)
+    preview_path = review.extract_preview(jdir / job["artifacts"]["gcode_3mf"], preview_plate, jdir)
     preview_source = "studio" if preview_path is not None else ""
     if preview_path is None:
         # 无头 Linux 的 Studio 常因缺 OpenGL 不写 plate_N.png：用输入模型兜底出预览
@@ -420,6 +432,8 @@ def slice_with_review(
         "attempts": attempts,
         "preview": {"file": "preview.png" if preview_path else None, "source": preview_source or None},
     }
+    if int(plate) == 0 and preview_source == "studio":
+        report["preview"]["plate"] = preview_plate
     job["report"] = report
     job["changes"] = changes
     job["attempts"] = attempts
@@ -428,7 +442,7 @@ def slice_with_review(
     meta = card.build_card(cfg, job, jdir, process_cfg=process_cfg, machine_cfg=machine_cfg)
     job["artifacts"]["card_html"] = meta["html"]
     report["card"] = meta
-    job["report"] = report
+    job["status"] = "sliced"
     jobs_mod.save(cfg, job)
     return job
 

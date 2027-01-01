@@ -275,8 +275,9 @@ class McpHttpTests(unittest.TestCase):
         code, resp = self.post("tools/list", {}, token=self.token)
         names = {t["name"] for t in resp["result"]["tools"]}
         self.assertTrue({"bambu_slice", "bambu_print", "bambu_status", "bambu_doctor", "bambu_engine_call",
-                         "bambu_wiki_search", "bambu_wiki_read"} <= names)
-        self.assertEqual(len(names), 17)
+                         "bambu_wiki_search", "bambu_wiki_read", "bambu_makerworld_search",
+                         "bambu_makerworld_info", "bambu_makerworld_download"} <= names)
+        self.assertEqual(len(names), 20)
         self.assertEqual(self.post("notifications/initialized", {}, token=self.token, notify=True)[0], 202)
 
     def test_doctor_reports_missing_studio(self):
@@ -367,6 +368,7 @@ class McpHttpTests(unittest.TestCase):
         # 2) 外挂料盘的 job 调 preflight：自动带 ams_mapping（引擎 ams_slot 不接受 254）
         jdir = Path(self.cfg["jobs_dir"]) / "job-ext"
         jdir.mkdir(parents=True, exist_ok=True)
+        (jdir / "m.gcode.3mf").write_bytes(b"fake slice")
         (jdir / "job.json").write_text(json.dumps({
             "job_id": "job-ext", "status": "sliced", "printer": "x2d",
             "artifacts": {"gcode_3mf": "m.gcode.3mf"},
@@ -402,6 +404,7 @@ class McpHttpTests(unittest.TestCase):
         # 3) 普通 AMS 单槽 job 仍走 ams_slot
         jdir2 = Path(self.cfg["jobs_dir"]) / "job-ams"
         jdir2.mkdir(parents=True, exist_ok=True)
+        (jdir2 / "m.gcode.3mf").write_bytes(b"fake slice")
         (jdir2 / "job.json").write_text(json.dumps({
             "job_id": "job-ams", "status": "sliced", "printer": "x2d",
             "artifacts": {"gcode_3mf": "m.gcode.3mf"},

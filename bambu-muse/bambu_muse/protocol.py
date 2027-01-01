@@ -5,12 +5,14 @@ MCP 的 stdio 传输是“一行一个 JSON 消息”（换行分隔，不是 LS
 from __future__ import annotations
 
 import json
-import os
 import queue
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
+
+from . import __version__
 
 
 class EngineUnavailable(RuntimeError):
@@ -29,9 +31,12 @@ class _StdioSession:
         self._q: "queue.Queue[dict | None]" = queue.Queue()
         self._next_id = 0
         self._err_tail: list[str] = []
-        self.proc = subprocess.Popen(
-            cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
+        try:
+            self.proc = subprocess.Popen(
+                cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
+        except OSError as exc:
+            raise EngineUnavailable(f"无法启动下游进程：{exc}") from exc
         self._t_out = threading.Thread(target=self._pump_stdout, daemon=True)
         self._t_err = threading.Thread(target=self._pump_stderr, daemon=True)
         self._t_out.start()
@@ -47,10 +52,12 @@ class _StdioSession:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(msg, dict):
+                # 常驻时也持续消费通知，避免在空闲期积压。服务端请求的 id 可与我方重复。
+                if isinstance(msg, dict) and "id" in msg and "method" not in msg:
                     self._q.put(msg)
         finally:
             self._q.put(None)
+            self.proc.stdout.close()
 
     def _pump_stderr(self) -> None:
         fh = None
@@ -65,26 +72,38 @@ class _StdioSession:
                 self._err_tail.append(line.rstrip()[:400])
                 del self._err_tail[:-20]
                 if fh:
-                    fh.write(line)
-                    fh.flush()
+                    try:
+                        fh.write(line)
+                        fh.flush()
+                    except OSError:
+                        # 日志盘满后仍须读完 stderr，防止子进程写满管道而卡死。
+                        with suppress(OSError):
+                            fh.close()
+                        fh = None
         finally:
+            self.proc.stderr.close()
             if fh:
-                fh.close()
+                with suppress(OSError):
+                    fh.close()
 
     def _send(self, obj: dict) -> None:
         if self.proc.poll() is not None:
             raise EngineUnavailable(f"下游进程已退出（code {self.proc.returncode}）：{self.stderr_tail()}")
         assert self.proc.stdin is not None
-        self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        try:
+            self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise EngineUnavailable(f"写入下游进程失败：{exc}") from exc
 
     def request(self, method: str, params: dict | None = None, timeout: float = 60) -> dict:
         self._next_id += 1
         rid = self._next_id
         self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         while True:
-            left = deadline - time.time()
+            left = deadline - time.monotonic()
             if left <= 0:
                 raise EngineTimeout(f"等待下游响应超时（{method}，{timeout}s）")
             try:
@@ -95,16 +114,16 @@ class _StdioSession:
                 raise EngineUnavailable(f"下游进程提前退出：{self.stderr_tail()}")
             if msg.get("id") == rid:
                 if "error" in msg:
-                    err = msg["error"] or {}
-                    raise RuntimeError(f"下游返回错误（{method}）：{err.get('message') or err}")
-                return msg.get("result") or {}
-            # 其它消息（通知 / 服务端请求）忽略
+                    err = msg["error"]
+                    detail = err.get("message") if isinstance(err, dict) else err
+                    raise RuntimeError(f"下游返回错误（{method}）：{detail or err}")
+                # initialize、tools/list 和 tools/call 均需返回对象，缺少 result 不能视作成功。
+                if not isinstance(msg.get("result"), dict):
+                    raise EngineUnavailable(f"下游响应格式错误（{method}）：缺少有效的 result 对象")
+                return msg["result"]
 
     def notify(self, method: str, params: dict | None = None) -> None:
-        try:
-            self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
-        except Exception:  # noqa: BLE001
-            pass
+        self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     def stderr_tail(self) -> str:
         return " | ".join(self._err_tail[-4:])
@@ -123,16 +142,13 @@ class _StdioSession:
                 self.proc.wait(timeout=2)
             except Exception:  # noqa: BLE001
                 pass
-        for stream in (self.proc.stdout, self.proc.stderr):
-            try:
-                if stream:
-                    stream.close()
-            except Exception:  # noqa: BLE001
-                pass
+        # 由读取线程关闭各自的流。孙进程若继承了管道，主线程也不会无限等待读锁。
+        for reader in (self._t_out, self._t_err):
+            reader.join(timeout=1)
 
 
 class StdioMcpTool:
-    """一次性会话：连上下游 MCP，initialize → 调一个方法 → 关闭。"""
+    """初始化一次，可串行调用多个方法，退出时回收子进程。"""
 
     PROTOCOL = "2025-06-18"
 
@@ -142,14 +158,19 @@ class StdioMcpTool:
         self._connect_timeout = connect_timeout
 
     def __enter__(self) -> "StdioMcpTool":
-        res = self._session.request("initialize", {
-            "protocolVersion": self.PROTOCOL,
-            "capabilities": {},
-            "clientInfo": {"name": "bambu-muse", "version": "0.1.0"},
-        }, timeout=self._connect_timeout)
-        self.server_info = res.get("serverInfo") or {}
-        self._session.notify("notifications/initialized", {})
-        return self
+        try:
+            res = self._session.request("initialize", {
+                "protocolVersion": self.PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "bambu-muse", "version": __version__},
+            }, timeout=self._connect_timeout)
+            self.server_info = res.get("serverInfo") or {}
+            self._session.notify("notifications/initialized", {})
+            return self
+        except BaseException:
+            # __enter__ 失败时不会调用 __exit__，此时会话也还没有交给 cloud 缓存。
+            self._session.close()
+            raise
 
     def __exit__(self, *exc) -> None:
         self._session.close()

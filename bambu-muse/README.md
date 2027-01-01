@@ -1,4 +1,8 @@
-# bambu-muse
+# bambu-muse v0.7.0
+
+Muse 现在能直接搜索 MakerWorld、按打印配置下载 3MF 工程。试着说「在 MakerWorld 国内站找一个适合 A1 的手机支架，列出可选配置」，或把模型分享链接发给 Muse，说明「只下载这个配置」。首次使用请先看下面的授权说明。
+
+> 从老版本升级时请重新切片、核对卡片并重新预检。旧版预检记录缺少打印机和盘号，不能继续使用。详见 [升级说明](HANDOVER.md) 和下文 §6.3。
 
 **给 Muse 用的拓竹 3D 打印工具**：部署在装了 Linux 版 Bambu Studio 的云电脑上，Muse 通过一个带令牌的 MCP 端点远程调用它，完成 **同步打印机 → 切片 → 检查/修正 → 预览卡片 → 派发 → 起打 → 看状态/暂停/继续/停止**。打印机保持云模式（不用开「仅局域网 + 开发者模式」），**Bambu Handy 照常可用**。切片时会自动核对打印机上的 AMS 与外挂料盘耗材，生成带预览图的检查卡片，并实时查一遍拓竹官方 Wiki。
 
@@ -7,6 +11,50 @@
 ---
 
 ## 1. 能做什么、不能做什么
+
+### 从 MakerWorld 下载模型
+
+入口在 Muse 对话和命令行。可用关键词搜索，也可直接传国内站或国际站的 HTTPS 模型页链接。带有 `#profileId-8986` 的链接会选中对应配置。只有一个打印配置时可直接下载。未选配置且有多个候选时，Muse 会列出机型、喷嘴、盘数、耗材、时长和 AMS 需求，等用户选定。站点给出的时间和用量只供参考。
+
+**下载授权**
+
+| 站点 | 搜索及公开详情 | 获取 3MF |
+|---|---|---|
+| 国内站 `cn` | 默认使用，无需登录 | 在服务端配置 `makerworld.cn_token_file`，指向已有权限的国内站授权文件 |
+| 国际站 `global` | 加 `--region global` 或使用国际站分享链接 | 默认调用云引擎的 `makerworld_download`。在云引擎安装目录运行一次 `npm run login` 完成 MakerWorld 登录。也可配置 `makerworld.global_token_file` 使用直连下载 |
+
+配置文件默认为 `~/.config/bambu-muse/config.json`。保留已有配置，按需添加这一段。示例中的文件路径需要换成服务账号可读的实际路径。
+
+```json
+{
+  "makerworld": {
+    "region": "cn",
+    "cn_token_file": "~/.config/bambu-muse/makerworld-cn.token",
+    "global_token_file": "",
+    "timeout_s": 30,
+    "max_mb": 256
+  }
+}
+```
+
+直连授权文件仅放一行对应站点的有效访问令牌，不带 `Bearer` 前缀。请给文件设置仅服务账号可读的权限，例如 Linux 下使用 `chmod 600`。登录 Bambu Studio 不会自动为本工具的国内站下载授权。当前未提供国内站交互登录。若没有可用授权，可在官方客户端完成下载，再交给本地文件入口。请勿将账号密码、Cookie 或令牌发送给 Muse。服务端的 MCP 访问令牌也不能用于 MakerWorld。
+
+修改配置后重启服务并刷新 Muse 工具清单。`bambu-muse doctor` 显示两站下载配置，检查时不读取令牌内容，授权有效性以实际下载结果为准。遇到登录、验证码或权限限制时停止，按站点提示处理。使用模型时请遵守作者标注的许可。
+
+```bash
+bambu-muse makerworld search "手机支架" --limit 5
+bambu-muse makerworld info 125824 --region cn
+bambu-muse makerworld download 125824 --region cn --instance-id 8986 --json
+bambu-muse makerworld info 'https://makerworld.com/en/models/40146-benchy-bambu-pla-basic'
+```
+
+数字模型 ID 和搜索默认使用 `makerworld.region`。链接优先按域名识别站点。选配置请传 `profiles[].instance_id`。模型 ID、配置编号和打印盘号分别表示三个不同的值。命令行退出码 0 表示成功，1 表示失败，2 可能表示还需选择配置，程序可检查 `needs_selection`。每个子命令均支持 `--json`。
+
+下载成功返回 `model_path`、`bytes`、`sha256`、模型来源、许可和选中的配置。文件保存在数据目录的 `uploads/makerworld/` 中。用户要求继续切片时，可把 `slice_args` 直接传给 `bambu_slice`，再按需指定 `printer` 和 `plate`。初次切片采用 `arrange=false`，保留作者排盘，原有越界修正仍可能重排。切片使用本地机型、工艺和耗材预设，请检查预览与报告。下载不会自动切片、派发或打印。
+
+单个 3MF 默认上限为 256 MiB，最多 1 万个归档成员，展开后合计不超过 2 GiB。直连请求的单次网络超时默认 30 秒，逐块下载。国际站云引擎由 `engine.timeout_s` 控制，先下载至独立临时目录，再按大小限制校验保存。两种路径均检查已知文件大小、ZIP 完整性和 3D 模型结构。不会执行内嵌的 G-code。仅提供原始 STL 等文件、没有打印配置的模型暂不支持此下载入口。
+
+### 功能概览
 
 | 环节 | 实现方式 | 状态 |
 |---|---|---|
@@ -17,7 +65,7 @@
 | 检查卡片 | 每个切片任务生成 `card.html`：首屏只放重要信息（预览图、预计时间/耗材/层高/喷嘴、同步速览、自动修正、错误与警告），耗材匹配表 / 完整同步 / 检查明细 / Wiki 参考折叠展示，点开再看 | ✅ 已实测（含浏览器截图检查） |
 | 拓竹 Wiki | 每次切片 / 预检 / 起打 / 暂停继续停止 / 状态 自动实时搜一遍 wiki.bambulab.com 并读 1–2 篇（JSON 缓存正文 7 天）；另给 Muse 两个 wiki 查询工具 | ✅ 已实测（真实访问 wiki） |
 | 派发到打印机（云上传） | 云引擎（开源项目 `bambu-cloud-mcp`）加载 **Bambu Studio 自带的网络插件**，走 Studio 自己的云通道 | ⚠️ 依赖引擎，见 §6 |
-| 起打 | 同上：引擎 `preflight_print` 拿一次性 `preview_id` → `print_file` 经拓竹云下发。引擎进程常驻复用，`preview_id` 记在 `job.json`；`bambu_print(job_id=..., preview_id=..., confirm=true)` 会自动带入该 job 的 `.gcode.3mf`（v0.6.3），只传 `job_id` 也可复用上次 preflight | ⚠️ 见 §6 |
+| 起打 | 预检通过并经用户确认后，用 `bambu_print(job_id=..., preview_id=..., confirm=true)` 提交。服务自动使用同一文件、打印机、盘号和槽位 | ⚠️ 见 §6 |
 | 状态 / 相机 / 历史 / 暂停继续停止 | 引擎 `get_status` 等工具，本工具透传；`bambu_status` 额外返回解析好的 `spools`（AMS 已装槽位 + 外挂料盘 254/255）和 `nozzle_units`（左右喷嘴直径与流量类型）；返回里附 `wiki` 建议 | ⚠️ 暂停/继续/停止在云模式下对 Studio 版本敏感，见 §6.4 |
 | 网格修复、完整视觉评审、自动换支撑 | 不做：审查只覆盖上面能验证的项；`enable_support` 等工艺改动只会作为警告建议，不会偷偷改 | ❌ |
 
@@ -66,9 +114,9 @@ bambu_slice
 - `sync.compare` 新增两类拦截：`nozzle_flow_mismatch`（机型配置的 `nozzle_volume_type` 与打印机实际不一致）和 `extruder_mismatch`（耗材所在槽位物理接的喷嘴与机型配置 `filament_map` 分给的喷嘴不一致；外挂 254=左、255=右，AMS 按 `extruder_ams_count` 判断）。
 - `bambu_slice(auto_fix=true)` 会自动调用 `sync.plan_machine_alignment` 生成 `nozzle_volume_type` / `default_nozzle_volume_type` / `filament_map` 覆盖，写进本次切片的机型配置（`machine_overrides`，不修改预设文件），并在 `changes` 记一条 `nozzle_align`、在 `report.machine_overrides` / `report.sync.machine_overrides` 留档；卡片和摘要展示对齐后的喷嘴。`filament_map` 使用字符串数组（如 `["2"]`）并同时写 `filament_map_mode="Manual"`，避免 Studio 拒绝整数数组或导出时回退到自动映射。
 - **最终 3MF 审计（v0.6.4）**：切片成功后读取 `Metadata/project_settings.config`，核对 `nozzle_volume_type` / `filament_map` 是否真的写进产物；不一致就直接判切片失败，不把错误文件交给起打。由于 Studio 项目级 `Manual` 仍可能把盘级 `Metadata/model_settings.config` 导出成 `Auto For Flush`，工具还会把每个盘的 `filament_map_mode` / `filament_maps` 同步成手动映射；审计结果保存在 `job.settings.nozzle_audit` 与 `report.nozzle_audit`。
-- 起打侧：引擎进程改为**常驻会话**（不再每次调用新起进程），`preflight_print` 返回的 `preview_id` 只存在于引擎进程内存，现在 `bambu_preflight_print` 后可单独调 `bambu_print`；`preview_id` 还会记到 `job.json`，`bambu_print` 可只传 `job_id` 复用上次 preflight 的 `preview_id` 与槽位映射。`preview_id` 过期/无效时工具会给出「立刻重新 preflight 再 print，中间不要重启服务」的提示。
+- 常驻引擎会话保存一次性 `preview_id`。本地任务的最近一次有效预检记录保存在 `job.json`，发起提交前即作废。超时或结果未知时，先查打印机状态，切勿重发。
 
-**外挂料盘（slot 254/255）**：打印机上报的外挂料盘和 AMS 一起参与同步与匹配。`254` = 单喷嘴机型（如 A1）的外挂料盘，或双喷嘴机型（X2D/H2D）的左侧/副喷嘴外挂；`255` = 双喷嘴机型的右侧/主喷嘴外挂。状态字段：X/H/P2 系列在 `vir_slot[] {id:"254"/"255", tray_type, tray_sub_brands, tray_color}`，A1/P1 系列在 `vt_tray {tray_type, ...}`，两种都解析。AMS 与外挂料盘都有同材料时默认优先 AMS；预设带颜色且外挂颜色更接近时选外挂；也可以用 `ams_slot=254/255` 或 `ams_mapping={"1":254}` 明确指定。起打阶段云引擎的 `ams_slot` 只接受 0–15，**外挂料盘必须用 `ams_mapping`**（`bambu_preflight_print(job_id=...)` 会自动这样做，`report.next` 和卡片摘要里也写了对应命令）。`printers.<key>.external_spool` 设为 `off` 可让自动匹配只看 AMS（显式指定 254/255 仍有效）。
+**外挂料盘（slot 254/255）**：打印机上报的外挂料盘和 AMS 一起参与同步与匹配。`254` = 单喷嘴机型（如 A1）的外挂料盘，或双喷嘴机型（X2D/H2D）的左侧主喷嘴外挂；`255` = 双喷嘴机型的右侧辅助喷嘴外挂。状态字段：X/H/P2 系列在 `vir_slot[] {id:"254"/"255", tray_type, tray_sub_brands, tray_color}`，A1/P1 系列在 `vt_tray {tray_type, ...}`，两种都解析。AMS 与外挂料盘都有同材料时默认优先 AMS；预设带颜色且外挂颜色更接近时选外挂；也可以用 `ams_slot=254/255` 或 `ams_mapping={"1":254}` 明确指定。起打阶段云引擎的 `ams_slot` 只接受 0–15，**外挂料盘必须用 `ams_mapping`**（`bambu_preflight_print(job_id=...)` 会自动这样做，切片结果的 `next` 字段会给出示例）。`printers.<key>.external_spool` 设为 `off` 可让自动匹配只看 AMS（显式指定 254/255 仍有效）。
 
 **返回给 Muse 的内容**：`structuredContent`（同 `jobs/<id>/job.json` 的 `report`，含 `sync / changes / review.errors / review.warnings / review.checks / wiki / ams_mapping / preview / card`）+ 一段 JSON 文本 + **PNG 预览图**（MCP `image` 内容块，直接在对话里展示）。`report.preview.source`：`studio`（切片器缩略图）/ `render`（本工具软件渲染，卡片上标「软件渲染预览」）/ `model_3mf`（输入 3mf 自带缩略图）。卡片摘要也在 `summary_markdown` 里。
 
@@ -142,7 +190,8 @@ bambu-muse/
 │   ├── protocol.py               ← MCP stdio 客户端（与引擎通信）
 │   ├── cloud.py                  ← 引擎适配层
 │   ├── diagnose.py               ← 环境自检
-│   └── mcpserver.py              ← Streamable HTTP MCP 服务 + 17 个工具
+│   ├── makerworld*.py            ← 模型搜索、打印配置、分区下载与 3MF 校验
+│   └── mcpserver.py              ← Streamable HTTP MCP 服务 + 20 个工具
 └── tests/                        ← 自带测试（python -m unittest discover -s tests）
 ```
 
@@ -154,7 +203,7 @@ bambu-muse/
 
 ```bash
 # 1) 传包、解压、进入目录
-unzip bambu-muse.zip && cd bambu-muse
+unzip bambu-muse-v0.7.0.zip && cd bambu-muse
 
 # 2) 一键安装（装系统依赖见下面的提示；--with-engine 会克隆并构建云引擎）
 bash install.sh --with-engine
@@ -225,18 +274,22 @@ curl -s http://127.0.0.1:8787/mcp -H "Authorization: Bearer <token>" -H 'Content
 - 如果云电脑和打印机在同一局域网 / 已有组网（Tailscale、ZeroTier 等）：直接填打印机在该网络里的 IP 即可。
 - 如果云电脑是公网 VPS、家里打印机在 NAT 后面：先实测 `bambu_engine_call("get_status")` 与 `preflight_print`/`print_file`；若报连不上打印机，两条路——在云电脑和家里常开设备之间组网（让云电脑能访问打印机 990/8883），或改成"云电脑只管切片、派发交给家里那台常开的电脑"。
 
-### 6.3 起打流程（引擎原生）
+### 6.3 切片任务与起打
 
-```
-bambu_engine_tools()                          # 看真实参数
-bambu_engine_call("slice_for_print", {...})    # 引擎用你的 Studio 预设切片并展示
-bambu_engine_call("preflight_print", {...})    # 检查耗材/AMS 匹配，返回 preview_id（10 分钟有效、一次性）
-bambu_print(job_id=..., preview_id=..., confirm=true)  # job_id 自动提供 .gcode.3mf；上传 + 起打
-bambu_status(printer=...)                      # 看进度
+**优先使用本工具的任务 ID。** 先向用户展示预览、预计时间、耗材、自动修正和警告。检查 `report.status`、`report.review.errors` 以及 `report.nozzle_audit`。任务仍在审查、存在审查错误、产物丢失或摘要不匹配时，服务拒绝预检与起打。
+
+```text
+bambu_preflight_print(job_id="...")
+# 仅在预检通过、拿到有效 ID 且用户明确同意起打后执行下一行
+bambu_print(job_id="...", preview_id="...", confirm=true)
+bambu_status(printer="x2d")
 ```
 
-`print_outcome` 取值：`started`（成功）/ `submitted` / `not_sent` / `rejected` / `unknown`（**可能已到打印机，先查状态，别重发**）。
-也支持把本工具切好的任务交给引擎：`bambu_preflight_print(job_id="...")` 会把 `jobs/<id>/*.gcode.3mf` 作为 `file` 传给引擎 `preflight_print`；引擎若不接受该文件（比如要求必须由它自己的 `slice_for_print` 产出），以其报错为准，改走 6.3 的原生流程。
+- 单盘切片默认用第 1 盘。`bambu_slice(plate=0, ...)` 切全部盘，审查每个有效盘并汇总用量。`report.review.stats.plate_ids` 列出可选盘，Studio 缩略图只展示其中一盘。预检时选定一个实际盘号，例如 `bambu_preflight_print(job_id="...", plate=2)`。
+- 服务按配置名解析 `engine_id`。单色 AMS 默认传 `ams_slot`，多色或外挂传 `ams_mapping`。即使显式传入 `preview_id`，服务也会带入原文件、打印机、盘号、槽位。重复提供的参数必须一致。省略 ID 时只取本任务最近一次有效预检。
+- 服务或引擎重启后要重新预检。无有效 ID、预检失败或任务已提交时请停止。起打结果为 `unknown`、请求超时或连接断开时，**先查打印机状态，切勿自动重发**。`submitted` 表示已提交，`started` 表示已开始，`not_sent` 或 `rejected` 需要先处理原因。
+
+**使用纯引擎文件时**，先用 `bambu_engine_tools()` 确认引擎的参数。若使用 `slice_for_print` 生成文件，可用 `bambu_preflight_print(file="...", ...)` 预检。得到用户确认后，用 `bambu_print(file="...", preview_id="...", confirm=true, ...)` 提交同一文件并显式传相同选项。此路径没有本地任务记录，文件和预检校验由引擎负责。
 
 ### 6.4 已知限制（照实写在前头）
 
@@ -248,7 +301,7 @@ bambu_status(printer=...)                      # 看进度
 
 ---
 
-## 7. 给 Muse 的工具清单（`POST /mcp`，17 个）
+## 7. 给 Muse 的工具清单（`POST /mcp`，20 个）
 
 | 工具 | 作用 | 关键参数 |
 |---|---|---|
@@ -256,11 +309,14 @@ bambu_status(printer=...)                      # 看进度
 | `bambu_printers` | 列出打印机与默认预设 | — |
 | `bambu_list_presets` | 查 Studio 预设名（含用户自建预设；返回 `presets`、`user_presets`、`user_count`、`user_dirs`） | `printer`, `kind`(machine/process/filament), `query` |
 | `bambu_upload_model` | 上传模型到云电脑 | `filename`, `content_base64` |
+| `bambu_makerworld_search` | 搜索模型，返回作者、许可和模型链接 | `query`、`region`、`limit`、`offset` |
+| `bambu_makerworld_info` | 查看模型和打印配置 | `model`、`region` |
+| `bambu_makerworld_download` | 下载选定配置的 3MF，返回本地 `model_path` | `model`、`region`、`instance_id` |
 | `bambu_slice` | **完整切片流程**：同步打印机核对耗材（AMS + 外挂料盘）/喷嘴 → 切片 → 审查/自动修正 → 预览图 → Wiki → 检查卡片。返回结构化报告 + PNG 预览图 | `model_path` 或 `model_base64`+`filename`；`printer`、`process`、`filaments[]`、`plate`、`arrange`、`orient`、`overrides`、`ams_slot`(0–15 或 254/255)、`ams_mapping`、`auto_fix`(默认 true)、`sync`(默认 true)、`wiki`(默认 true) |
 | `bambu_jobs` / `bambu_job` | 任务列表 / 详情（含 card 状态、changes、warnings、卡片/预览图路径） | `limit` / `job_id` |
-| `bambu_status` | 实时打印状态（引擎 `get_status`，format=json），额外返回 `spools`：`ams` / `external`(254/255) / `loaded`（每项带 `brand` / `brand_preset` / `brand_note`）、`nozzle_units`（含 `side_label`）/ `nozzle_summary`（左主/右辅），引擎 markdown 的喷嘴段会被校正；附 `wiki` | `printer`、`detailed` |
-| `bambu_preflight_print` | 打印前检查，返回 `preview_id`；传 `job_id` 时自动带切片时核对出的槽位映射（AMS 单槽→`ams_slot`；多色或外挂 254/255→`ams_mapping`），附 `wiki` | `job_id` 或 `arguments{...}` |
-| `bambu_print` | 云起打（引擎 `print_file`），传 `job_id` 自动提供 `.gcode.3mf`，附 `wiki` | `confirm=true`、`job_id`（推荐）、`preview_id`、`ams_slot`(仅 AMS 0–15)/`ams_mapping`(含外挂必须用它)、`arguments` |
+| `bambu_status` | 实时打印状态（引擎 `get_status`，format=json），额外返回 `spools`：`ams` / `external`(254/255) / `loaded`（每项带 `brand` / `brand_preset` / `brand_note`）、`nozzle_units`（含 `side_label`）/ `nozzle_summary`（左主/右辅），引擎 markdown 的喷嘴段会被校正；附 `wiki` | `printer`（配置名或 `engine_id`）、`detailed` |
+| `bambu_preflight_print` | 核对本地任务并返回一次性 `preview_id`，自动传递槽位和目标打印机 | `job_id` 或原生 `file`。全盘任务还需 `plate` |
+| `bambu_print` | 使用预检时的文件、打印机、盘号与槽位，冲突时拒绝提交 | `confirm=true`，推荐同时提供 `job_id` 和 `preview_id`。原生文件用 `file` 和 `preview_id` |
 | `bambu_pause` / `bambu_resume` / `bambu_stop` | 暂停/继续/停止，附 `wiki` | `confirm=true`、`printer`、`arguments` |
 | `bambu_engine_tools` | 列出引擎全部工具及参数 | — |
 | `bambu_engine_call` | 透传调用任意引擎工具（高级/兜底）；起打/预检/状态/控制类会自动附 `wiki` | `tool`、`arguments`、控制类需 `confirm=true` |
@@ -295,9 +351,25 @@ bambu-muse serve                                          # 启动 MCP HTTP 服�
 
 ---
 
-## 9. 实测记录（诚实版）
+## 9. 实测记录
 
-**这台开发机上已实际跑通**（Windows，Bambu Studio 02.07.01.62 官方安装版，真实 BBL 预设）：
+### v0.7.0 的 MakerWorld 验证
+
+- Windows、Python 3.12.14，全部 188 项自动化测试通过，其中 38 项覆盖 MakerWorld。
+- 国内站和国际站均实测过搜索、读取模型详情和多配置待选。国内站中文搜索使用「手机支架」。两个站点的匿名下载请求均返回 HTTP 403，要求登录。
+- 授权下载的成功路径使用模拟 HTTP 响应和模拟云引擎验证。另用本机 Bambu Studio 自带的 5 个校准工程验证 3MF 检查与保存，保存结果和原文件逐字节一致。未登录实际账号下载或连接打印机。
+- 模拟下载返回 Studio 自带的 `flowrate-test-pass1.3mf` 后，将 `slice_args` 传给本机 Bambu Studio 02.07.01.62 离线切片。A1、X2D 预设都通过了审查并生成预览图和 HTML 卡片。两次均识别出 9 个模型。Studio 预估 A1 耗时 30 分 7 秒、用料 13.38 g，X2D 耗时 26 分 24 秒、用料 13.29 g。
+- 如果 Studio 没在 `result.json` 中提供模型列表，程序会核对该盘的三角面数、`plate_N.json` 中的模型边界、G-code 头部的最高 Z。缺少可靠数据时会提示无法核对盘面，明确的空盘或越界仍会阻止通过审查。
+
+### v0.6.5 本地验证
+
+- Windows、Python 3.12.14，运行 `python -m unittest discover -s tests`，140 项测试全部通过。覆盖模拟 Studio 导出、3MF 逐盘核对、STL 审查、预检、打印回执和引擎进程清理。对同一任务和预检并发提交 12 次，只有 1 次到达模拟引擎。并发保护范围为单个服务进程。
+- 用 `tracemalloc` 分别测量特定函数的 Python 峰值内存。合成的 48 MiB G-code 首次修补 3MF 盘级映射从 125.5 MiB 降至 3.5 MiB。10 万个三角面的二进制 STL 悬垂审查从 50.5 MiB 降至约 112 KiB。软件预览、Studio 进程及整个服务的内存未计入。
+- 本版未连接真实 Bambu Studio、云引擎或打印机。X2D 的 `05FE_803C`、实际喷嘴编码和 A1 外挂料盘预检仍需现场确认。
+
+### 历史版本验证记录
+
+以下是此前开发机和现场的记录，保留供排障参考。早期 Windows 环境使用 Bambu Studio 02.07.01.62 官方安装版和真实 BBL 预设。
 
 - 预设继承链展开：`Bambu Lab X2D 0.4 nozzle` / `0.20mm Standard @BBL X2D` / `Bambu PLA Basic @BBL X2D 0.4 nozzle` 与 A1 对应预设展开为完整配置（含 `include` 模板 gcode）。
 - 真实切片：`samples/cube_20mm.stl` →
@@ -429,9 +501,11 @@ bambu-muse serve                                          # 启动 MCP HTTP 服�
 | 卡片预览图显示「软件渲染预览」 | 正常兜底：Linux 无头 Studio 没写 `plate_N.png` 时本工具自己渲染；能看外形，但不是切片器盘面截图。若连兜底都失败才出现「没有取到预览图」 |
 | 卡片/警告里出现「未能同步打印机状态」 | 打印机离线、引擎没装，或 `get_status` 没取到状态——切片本身已完成，起打前自己核对 AMS。修法看 `bambu_doctor` 的 engine 项与 `report.sync.reason` |
 | 切片被拒：`打印机同步核对未通过` | 逐条看 `mismatches`：`filament_missing`（打印机上找不到对应材料）、`filament_id_mismatch`（预设型号与槽位设置不一致）、`nozzle_flow_mismatch`（双喷嘴流量类型与打印机实际不一致）、`extruder_mismatch`（耗材接的喷嘴与 `filament_map` 分配不一致）。按提示换 `filaments` 预设、用 `ams_slot/ams_mapping` 指定槽位（外挂 254/255），或开 `auto_fix` 让工具自动对齐喷嘴/挤出机；确实要跳过核对得用户同意后传 `sync=false` |
-| 打印机暂停报 `05FE_803C`（左/右喷嘴设置与切片文件不一致） | 升级 v0.6.4 并**重新切片**，不要复用 0.6.3 及以前切好的旧 3MF。保持 `auto_fix=true`，核对 `bambu_status.nozzle_units` 的 `physical_id`（X2D/H2D：1=左、0=右）与 `side_label`，`changes` 里应有 `nozzle_align`，`report.nozzle_audit.ok=true`。耗材在右外挂（255）时 `filament_map` 应为 `["2"]`；若审计失败，工具会直接拦下该切片文件，不要强行起打 |
-| `bambu_print` 报 `expected string, received undefined at file` | v0.6.2 及以前显式传 `preview_id` 时漏传 G-code 路径。升级 v0.6.3，并改成 `bambu_print(job_id=..., preview_id=..., ams_mapping=..., confirm=true)`；`job_id` 会自动提供 `.gcode.3mf`，不要只传 `preview_id` |
-| `bambu_print` 报 `preview_id` 找不到/过期/无效 | `preview_id` 只在常驻引擎进程内有效（服务/引擎重启或已经用过一次就失效）。立刻重新 `bambu_preflight_print(job_id=...)` 拿新的，再紧接着 `bambu_print(job_id=..., preview_id=..., confirm=true)`（或直接 `bambu_print(job_id=..., confirm=true)` 复用上次 preflight），中间不要重启服务 |
+| 打印机暂停报 `05FE_803C` | 更新至 v0.6.5，重新切片。对照实机核对 `nozzle_units` 的左右与流量，再看 `report.nozzle_audit.ok` 及每盘的 `filament_maps`。右外挂 255 对应 `["2"]`。原分配已匹配时可能没有 `nozzle_align` 变更 |
+| 找不到 `file` 或文件摘要不符 | 使用同一任务的 `job_id`。产物被移动或修改后应重新切片、重新预检 |
+| 旧预检记录不完整、ID 过期或找不到 | 升级、服务或引擎重启后重新预检。若已尝试起打，先查打印机状态确认没有收到任务 |
+| 起打超时、断连或 `print_outcome=unknown` | 任务可能已经到达打印机。用 `bambu_status` 或 Handy 核实，切勿直接重发 |
+| 找不到盘号或缺少盘面信息 | 对照 `report.review.stats.plate_ids` 和 `result.json`。缺少对应 G-code 或盘面记录时重新切片 |
 | 温度范围和打印机上设的不一样 | v0.5.1 起温度不再参与核对、也不拦切片：打印机“编辑耗材”里的 220–270℃ 与预设的 230–270℃ 不一致不影响切；卡片/同步结果里仍能看到两边数值，只是不再比对了 |
 | 切片被拒：`预设型号与打印机槽位设置不一致`（`filament_id_mismatch`） | 槽位上报的 `tray_info_idx`（如 `GFG99`=Generic PETG）与预设的 `filament_id`（如 `GFG02`=Bambu PETG HF）不同。换用同型号的预设，或在打印机上把槽位耗材改成与预设一致的品牌型号（外挂料盘要在屏幕/Handy 里手动编辑并选对型号） |
 | `bambu_list_presets` 看不到自建耗材预设 / 读不到云端所有预设 | v0.6.1 起会扫描 Studio 用户目录；先看 `bambu-muse doctor` 的 `user_presets` 项是否列出目录、`bambu_list_presets` 的 `user_presets` 是否有你的预设。没有的话确认目录（Linux `~/.config/BambuStudio/user/<uid>/filament`，Flatpak 在 `~/.var/app/com.bambulab.BambuStudio/config/BambuStudio/user/<uid>/filament`），或在 config.json 的 `studio.user_dir` 填那个含 `filament/` 的目录后重启服务 |

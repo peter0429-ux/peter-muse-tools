@@ -464,7 +464,8 @@ def build_card(cfg: dict, job: dict, job_dir: str | Path | None = None, *,
     printer = report.get("printer") or {}
     model_name = (job.get("input") or {}).get("name") or "未命名模型"
     process_name = settings.get("process_preset") or "—"
-    plate = settings.get("plate") or 1
+    plate = settings.get("plate", 1)
+    plate_text = "全部盘合计" if plate == 0 else f"第 {plate} 盘"
     layer_h = None
     support = None
     nozzle = None
@@ -484,6 +485,8 @@ def build_card(cfg: dict, job: dict, job_dir: str | Path | None = None, *,
             tag = '<span class="pv-tag">软件渲染预览</span>'
         elif preview_source == "model_3mf":
             tag = '<span class="pv-tag">来自 3MF 缩略图</span>'
+        elif plate == 0 and (report.get("preview") or {}).get("plate"):
+            tag = f'<span class="pv-tag">第 {esc(report["preview"]["plate"])} 盘预览</span>'
         preview_html = f'<img src="{data_uri}" alt="切片预览图">{tag}'
     else:
         preview_html = '<div class="none">这次切片没有取到预览图</div>'
@@ -559,7 +562,7 @@ def build_card(cfg: dict, job: dict, job_dir: str | Path | None = None, *,
       <span class="pill {cls}">{esc(label)}</span>
     </div>
     <h1>{esc(model_name)}</h1>
-    <p class="sub"><b>{esc(printer.get('label') or job.get('printer'))}</b> · {esc(process_name)} · 第 {esc(plate)} 盘 · 尚未起打</p>
+    <p class="sub"><b>{esc(printer.get('label') or job.get('printer'))}</b> · {esc(process_name)} · {esc(plate_text)} · 尚未起打</p>
     <div class="hero">
       <div class="pv">{preview_html}</div>
       <div class="metrics">{metrics_html}</div>
@@ -604,6 +607,10 @@ def summary_markdown(job: dict) -> str:
     lines = [f"### 切片检查卡 · {job.get('input', {}).get('name', '')}",
              f"- 状态：{report.get('status_label') or (STATUS_META.get(report.get('status') or '', ('—',))[0])}（{report.get('headline') or ''}）",
              f"- 打印机：{job.get('printer')} · 工艺：{(job.get('settings') or {}).get('process_preset')}"]
+    if (job.get("settings") or {}).get("plate") == 0:
+        preview_plate = (report.get("preview") or {}).get("plate")
+        hint = f"，图片仅展示第 {preview_plate} 盘" if preview_plate else ""
+        lines.append(f"- 全部盘合计{hint}。预检时请指定要打印的盘号。")
     nozzle_txt = _nozzle_summary(report.get("sync") or {})
     if nozzle_txt:
         lines.append(f"- 喷嘴：{nozzle_txt}")

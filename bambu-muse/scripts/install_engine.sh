@@ -47,9 +47,12 @@ cat <<EOF
 引擎已就绪：$ENGINE_DIR
 把 bambu-muse 的配置 engine.dir 设成这个路径（默认 ~/bambu-cloud-mcp 时可不管）。
 
-还需要在云电脑上做两件事（见 README「云引擎」一节）：
+云打印还需要在云电脑上完成以下设置（见 README「云引擎」一节）：
   1. 用 Bambu Studio 图形界面登录你的拓竹账号（引擎复用它的登录态和网络插件）；Studio 平时不用一直开着。
   2. 导出切片预设：cd $ENGINE_DIR && python3 scripts/export-presets.py --list
      （按提示导出 machine / process / filament 预设，供引擎的 slice_for_print 使用）
   3. 在 Muse 里调 bambu_engine_tools 看 add_printer 的参数，把 X2D 和 A1 各添加一次（IP + 访问码 + 序列号）。
+
+如需通过云引擎下载 MakerWorld 国际站模型，请在 $ENGINE_DIR 下运行 npm run login。
+国内站下载授权请参阅 README「从 MakerWorld 下载模型」。
 EOF

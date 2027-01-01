@@ -622,9 +622,6 @@ def _parse_status_text(text: str):
         return json.loads(s)
     except Exception:  # noqa: BLE001
         pass
-    if "No status data available" in s or s.startswith("Error") or "## " in s:
-        # 不是 JSON：看看能不能截出对象（例如前面带打印机名字前缀）
-        pass
     a, b = s.find("{"), s.rfind("}")
     if 0 <= a < b:
         try:
@@ -632,6 +629,15 @@ def _parse_status_text(text: str):
         except Exception:  # noqa: BLE001
             return None
     return None
+
+
+def status_payload(result: dict) -> dict | None:
+    """状态查询和切片同步共用同一解析顺序。优先使用有实际状态字段的结构化结果。"""
+    sc = result.get("structured")
+    if isinstance(sc, dict) and any(k in sc for k in ("print", "gcode_state", "ams", "device", "vir_slot", "vt_tray")):
+        return sc
+    data = _parse_status_text(result.get("text") or "")
+    return data if isinstance(data, dict) else None
 
 
 def fetch_snapshot(cfg: dict, printer_key: str) -> dict:
@@ -656,12 +662,7 @@ def fetch_snapshot(cfg: dict, printer_key: str) -> dict:
     n = cloud.normalize_call(raw)
     if not n["ok"]:
         return {**base, "ok": False, "online": False, "reason": f"引擎返回错误：{(n['text'] or '未知错误')[:300]}"}
-    sc = n.get("structured") if isinstance(n.get("structured"), dict) else None
-    status = sc if (sc and ("gcode_state" in sc or "ams" in sc or "print" in sc)) else None
-    if status is None:
-        status = _parse_status_text(n["text"])
-    if status is None and sc is not None:
-        status = sc
+    status = status_payload(n)
     if not isinstance(status, dict):
         reason = "打印机没有上报状态（可能离线）；引擎返回：" + (n["text"] or "")[:200]
         return {**base, "ok": False, "online": False, "reason": reason}

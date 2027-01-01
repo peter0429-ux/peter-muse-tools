@@ -19,6 +19,13 @@
     "timeout_s": 240,
     "env": {}
   },
+  "makerworld": {
+    "region": "cn",
+    "timeout_s": 30,
+    "max_mb": 256,
+    "cn_token_file": "",
+    "global_token_file": ""
+  },
   "jobs_dir": "~/.local/share/bambu-muse/jobs",
   "default_printer": "x2d",
   "printers": {

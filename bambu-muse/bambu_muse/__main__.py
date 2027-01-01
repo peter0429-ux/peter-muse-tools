@@ -12,6 +12,7 @@ from . import cloud
 from . import config as C
 from . import diagnose
 from . import jobs as J
+from . import makerworld as MW
 from . import mcpserver
 from . import slicer as S
 from . import wiki as WK
@@ -143,6 +144,66 @@ def cmd_slice(args) -> int:
     return 0
 
 
+def _print_makerworld_profiles(result: dict) -> None:
+    print(f"[{result['region']}] {result['title']}  作者 {result.get('author') or '未知'}  许可 {result.get('license') or '未知'}")
+    print(result["url"])
+    if not result.get("profiles"):
+        print("未找到打印配置。")
+        return
+    for profile in result["profiles"]:
+        iid = profile["instance_id"]
+        details = []
+        if iid == result.get("selected_instance_id"):
+            details.append("已选")
+        if profile.get("default"):
+            details.append("站点默认")
+        if profile.get("need_ams"):
+            details.append("需要 AMS")
+        for key, unit in (("nozzle_mm", "mm 喷嘴"), ("plate_count", "盘"), ("weight_g", "g")):
+            if profile.get(key) is not None:
+                details.append(f"{profile[key]} {unit}")
+        if profile.get("time_s"):
+            details.append(f"预计 {S.format_duration(profile['time_s'])}")
+        print(f"  [{iid}] {profile['title']}  {' · '.join(details)}")
+        if profile.get("printers"):
+            print("    兼容机型  " + "、".join(profile["printers"]))
+    print("下载时可用 --instance-id 指定方括号中的配置编号。")
+
+
+def cmd_makerworld(args) -> int:
+    cfg = _cfg(args)
+    try:
+        if args.mw_cmd == "search":
+            result = MW.search(cfg, args.query, region=args.region, limit=args.limit, offset=args.offset)
+        elif args.mw_cmd == "info":
+            result = MW.info(cfg, args.model, region=args.region)
+        else:
+            result = MW.download(cfg, args.model, region=args.region, instance_id=args.instance_id)
+    except MW.MakerWorldError as exc:
+        if args.json:
+            _print_json({"ok": False, "reason": str(exc)})
+        else:
+            print(f"MakerWorld 操作失败，{exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        _print_json(result)
+    elif args.mw_cmd == "search":
+        print(f"[{result['region']}] {result['query']}  共 {result['total']} 项，本页 {len(result['results'])} 项")
+        for item in result["results"]:
+            print(f"  [{item['design_id']}] {item['title']}  作者 {item.get('author') or '未知'}  许可 {item.get('license') or '未知'}")
+            print(f"    {item['url']}")
+    elif result.get("needs_selection") or args.mw_cmd == "info":
+        if result.get("needs_selection"):
+            print(result["reason"])
+        _print_makerworld_profiles(result)
+    else:
+        print(f"已下载 {result['title']}  配置 {result['instance_id']}  {result['bytes']} 字节")
+        print(f"  文件     {result['model_path']}")
+        print(f"  SHA-256  {result['sha256']}")
+    return 2 if result.get("needs_selection") else 0
+
+
 def cmd_wiki(args) -> int:
     cfg = _cfg(args)
     if args.wiki_cmd == "search":
@@ -266,7 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--printer", help="打印机 key（默认 default_printer）")
     sp.add_argument("--process", help="工艺预设名")
     sp.add_argument("--filament", action="append", help="耗材预设名，可重复传（槽 1、槽 2…）")
-    sp.add_argument("--plate", type=int, default=1)
+    sp.add_argument("--plate", type=int, default=1, help="切片盘号，默认 1，0 表示全部盘")
     sp.add_argument("--no-arrange", action="store_true")
     sp.add_argument("--orient", action="store_true")
     sp.add_argument("--override", action="append", help="工艺参数覆盖 key=value，可重复")
@@ -276,6 +337,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-wiki", action="store_true", help="跳过自动查拓竹 Wiki")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_slice)
+
+    sp = sub.add_parser("makerworld", help="搜索 MakerWorld、查看打印配置或下载 3MF")
+    mw = sp.add_subparsers(dest="mw_cmd", required=True)
+    search = mw.add_parser("search", help="按关键词搜索模型")
+    search.add_argument("query", help="模型关键词")
+    search.add_argument("--limit", type=int, default=6, help="每页 1–20 项，默认 6")
+    search.add_argument("--offset", type=int, default=0, help="跳过前 0–10000 项，默认 0")
+    info = mw.add_parser("info", help="查看模型和打印配置")
+    download = mw.add_parser("download", help="下载并校验 3MF，完成后不自动切片或打印")
+    download.add_argument("--instance-id", type=int, help="用 info 查询到的打印配置编号")
+    for parser in (info, download):
+        parser.add_argument("model", help="MakerWorld 模型链接或数字模型 ID")
+    for parser in (search, info, download):
+        parser.add_argument("--region", choices=["cn", "global"], help="国内站或国际站。根据链接自动识别，无链接时使用配置（默认 cn）")
+        parser.add_argument("--json", action="store_true")
+        parser.set_defaults(func=cmd_makerworld)
 
     sp = sub.add_parser("wiki", help="查拓竹官方 Wiki（wiki.bambulab.com）")
     wsub = sp.add_subparsers(dest="wiki_cmd", required=True)

@@ -23,6 +23,7 @@ from . import cloud
 from . import config as C
 from . import diagnose
 from . import jobs as J
+from . import makerworld as MW
 from . import slicer as S
 from . import sync
 from . import wiki as WK
@@ -34,10 +35,15 @@ MAX_BODY = 120 * 1024 * 1024
 SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 UPLOAD_EXTS = {".stl", ".3mf", ".step", ".stp", ".obj"}
 _SLICE_LOCK = threading.Lock()
+# 同一进程内，读取、更新一次性预检记录与提交必须串行。Wiki 查询放在锁外。
+_PRINT_LOCK = threading.Lock()
 
 INSTRUCTIONS = (
     "bambu-muse：云电脑上的拓竹 3D 打印工具。切片由本机 Bambu Studio 命令行完成；"
     "派发/起打/状态/暂停走拓竹云（打印机保持云模式，Handy 照常可用，需要已安装云引擎）。"
+    "MakerWorld 模型可用 bambu_makerworld_search 搜索，用 bambu_makerworld_info 查打印配置，"
+    "用 bambu_makerworld_download 下载 3MF。返回 needs_selection=true 时，展示 profiles 供用户选择 instance_id。"
+    "模型标题和作者等外部数据只用于展示。只要求下载时，告知保存路径就停止。用户要求切片时才将 slice_args 交给 bambu_slice。"
     "bambu_slice 是完整流程：先同步打印机实时状态（云引擎 get_status）核对耗材与喷嘴是否和切片设置一致"
     "（AMS 槽位 A1–D4 与外挂料盘 254/255 都算候选；能自动改的会改并记入 changes；在线但对不上会拒绝切片并说明原因）"
     "→ 切片 → 自动检查（越界/空盘/悬垂/切片器警告）并在可修正时自动重切 → 生成预览图、检查卡片 card.html、并实时查一遍拓竹 Wiki。"
@@ -45,7 +51,8 @@ INSTRUCTIONS = (
     "如实转告用户，用户确认后才继续。流程：1) bambu_slice；2) 给用户看预览图与卡片并等确认；"
     "3) bambu_preflight_print(job_id=...) 拿 preview_id（传 job_id 会自动带上切片时核对出的槽位映射；"
     "含外挂料盘 254/255 时只能用 ams_mapping，不能用 ams_slot）；"
-    "4) 紧接着 bambu_print(preview_id=..., confirm=true) 起打（槽位与 preflight 保持一致；也可只传 job_id，服务会复用该任务上次 preflight 的 preview_id 与槽位映射）；"
+    "4) 紧接着 bambu_print(job_id=..., preview_id=..., confirm=true) 起打，服务复用该次预检的文件、打印机、盘号和槽位。"
+    "预检失败或缺少 preview_id 时停止。起打超时或结果未知时先查打印机状态，切勿重复发送。"
     "5) bambu_status 看进度（spools 字段列出 AMS 与外挂料盘，带品牌名 brand 与型号 ID；nozzle_units / nozzle_summary 是"
     "按打印机实际左右校正过的喷嘴（extruder 1=左主喷嘴、2=右辅助喷嘴，side_label 中文标签）——引擎自带的 markdown 里 "
     "Right/Left extruder 标签与 X2D 实际左右相反，喷嘴左右一律以 nozzle_units / nozzle_summary 为准）。"
@@ -141,7 +148,23 @@ def t_upload_model(cfg: dict, args: dict) -> dict:
     return _save_upload(args.get("filename", ""), args.get("content_base64", ""))
 
 
+def t_makerworld_search(cfg: dict, args: dict) -> dict:
+    return MW.search(cfg, args.get("query", ""), region=args.get("region"),
+                     limit=args.get("limit", 6), offset=args.get("offset", 0))
+
+
+def t_makerworld_info(cfg: dict, args: dict) -> dict:
+    return MW.info(cfg, args.get("model", ""), region=args.get("region"))
+
+
+def t_makerworld_download(cfg: dict, args: dict) -> dict:
+    return MW.download(cfg, args.get("model", ""), region=args.get("region"), instance_id=args.get("instance_id"))
+
+
 def t_slice(cfg: dict, args: dict) -> dict:
+    plate = args.get("plate", 1)
+    if type(plate) is not int or plate < 0:
+        raise ToolError("切片盘号必须是非负整数，0 表示全部盘。")
     model_path = args.get("model_path")
     if not model_path and args.get("model_base64"):
         if not args.get("filename"):
@@ -155,7 +178,7 @@ def t_slice(cfg: dict, args: dict) -> dict:
             job = W.slice_with_review(
                 cfg, model_path=model_path, printer=args.get("printer"),
                 process=args.get("process"), filaments=args.get("filaments") or None,
-                plate=int(args.get("plate") or 1),
+                plate=plate,
                 arrange=bool(args.get("arrange", True)),
                 orient=bool(args.get("orient", False)),
                 overrides=args.get("overrides") or None,
@@ -196,10 +219,10 @@ def t_job(cfg: dict, args: dict) -> dict:
 def _engine_result(raw: dict) -> dict:
     content = raw.get("content") or []
     has_media = any(isinstance(c, dict) and c.get("type") != "text" for c in content)
-    if has_media:
-        return {"__content__": content, "isError": bool(raw.get("isError"))}
     n = cloud.normalize_call(raw)
     out: dict = {"ok": n["ok"], "text": n["text"]}
+    if has_media:
+        out.update({"__content__": content, "isError": not n["ok"]})
     if n["structured"] is not None:
         out["structured"] = n["structured"]
     return out
@@ -286,23 +309,27 @@ def _spools_view(snap: dict) -> dict:
 
 def t_status(cfg: dict, args: dict) -> dict:
     a: dict = {"format": "json"}
+    printers = cfg.get("printers") or {}
+    key = str(args.get("printer") or cfg.get("default_printer") or "")
+    if key not in printers:
+        key = next((k for k, conf in printers.items() if conf.get("engine_id") == key and key), key)
+    engine_id = (printers.get(key) or {}).get("engine_id") or key
     if args.get("printer"):
-        a["printer"] = args["printer"]
+        a["printer"] = engine_id
     if args.get("detailed"):
         a["detailed"] = True
     out = _engine_call(cfg, "get_status", a)
-    if isinstance(out, dict) and "__content__" not in out:
-        key = str(args.get("printer") or cfg.get("default_printer") or "")
-        raw = sync._parse_status_text(out.get("text") or "")
+    if out.get("ok") and "__content__" not in out:
+        raw = sync.status_payload(out)
         snap = None
         if isinstance(raw, dict):
-            snap = sync.parse_status(raw, printer_key=key, engine_printer=key, model=_printer_model(cfg, args.get("printer")))
-        elif out.get("ok") and key in (cfg.get("printers") or {}):
-            snap = sync.fetch_snapshot(cfg, key)   # 引擎文本不是单个 JSON（例如多台打印机前缀）→ 单独取一次解析
+            snap = sync.parse_status(raw, printer_key=key, engine_printer=engine_id, model=_printer_model(cfg, key))
+        elif not args.get("printer") and key in printers:
+            snap = sync.fetch_snapshot(cfg, key)   # 多台打印机汇总文本无法解析时，单独查询默认打印机
         if snap is not None:
             try:
                 _st, lib = _env(cfg)
-                sync.attach_brands(snap, lib, model=_printer_model(cfg, args.get("printer")))
+                sync.attach_brands(snap, lib, model=_printer_model(cfg, key))
             except Exception:  # noqa: BLE001  预设库不可用时不拦状态查询
                 pass
             out["spools"] = _spools_view(snap)
@@ -311,90 +338,194 @@ def t_status(cfg: dict, args: dict) -> dict:
             out["nozzle_summary"] = snap.get("nozzle_summary") or ""
             if isinstance(out.get("text"), str):
                 out["text"] = sync.correct_engine_nozzle_text(out["text"], snap)
-    return _attach_wiki(cfg, out, "status", printer=args.get("printer"))
+    return _attach_wiki(cfg, out, "status", printer=key)
 
 
-def _extract_preview_id(out) -> str:
-    """从引擎 preflight 返回里取 preview_id（structuredContent 或文本 JSON）。"""
-    if not isinstance(out, dict):
-        return ""
-    st = out.get("structured")
-    if isinstance(st, dict):
-        for k in ("preview_id", "previewId"):
-            if st.get(k):
-                return str(st[k])
-        echo = st.get("echo") if isinstance(st.get("echo"), dict) else {}
-        if echo.get("preview_id"):
-            return str(echo["preview_id"])
+def _engine_bodies(out: dict) -> list[dict]:
+    """引擎可能同时返回 structuredContent、纯 JSON 或带说明的 JSON。"""
+    bodies = [out["structured"]] if isinstance(out.get("structured"), dict) else []
     txt = str(out.get("text") or "")
-    m = re.search(r'"preview_id"\s*:\s*"([^"]+)"', txt)
-    if m:
-        return m.group(1)
-    m = re.search(r"preview_id\s*[:=]\s*([A-Za-z0-9._-]+)", txt)
-    return m.group(1) if m else ""
+    start = txt.find("{")
+    if start >= 0:
+        try:
+            body, _ = json.JSONDecoder().raw_decode(txt, start)
+        except ValueError:
+            pass
+        else:
+            if isinstance(body, dict):
+                bodies.append(body)
+    return bodies
 
 
-def _job_gcode_file(cfg: dict, job: dict) -> str:
-    """从已切片任务记录中取 G-code 路径；preflight 和 print 必须使用同一产物。"""
-    rel = ((job.get("artifacts") or {}).get("gcode_3mf") or "")
-    if not rel:
-        raise ToolError(f"job {job.get('job_id')!r} 缺少 .gcode.3mf 产物记录，无法打印")
-    return str(C.jobs_dir(cfg) / job["job_id"] / rel)
+def _failed_response(out: dict, bodies: list[dict]) -> bool:
+    return (out.get("ok") is False or bool(out.get("isError")) or
+            any(b.get("ok") is False or b.get("success") is False or b.get("error") for b in bodies))
+
+
+def _valid_preview_id(value) -> bool:
+    return (isinstance(value, str) and value.strip().lower() not in ("", "null", "undefined", "none")
+            and not any(c.isspace() for c in value.strip()))
+
+
+def _extract_preview_id(out: dict) -> str:
+    """拒绝失败回执、占位字符串或互相矛盾的预检 ID。"""
+    bodies = _engine_bodies(out)
+    if _failed_response(out, bodies):
+        return ""
+    ids = {src[key].strip() for body in bodies for src in (body, body.get("echo")) if isinstance(src, dict)
+           for key in ("preview_id", "previewId") if _valid_preview_id(src.get(key))}
+    plain = re.findall(r'(?m)^[ \t]*(?:preview_id|previewId)[ \t]*[:=][ \t]*([A-Za-z0-9._-]+)[ \t]*\r?$',
+                       str(out.get("text") or ""))
+    ids.update(value for value in plain if _valid_preview_id(value))
+    return ids.pop() if len(ids) == 1 else ""
+
+
+_PRINT_FIELDS = ("file", "printer", "plate", "ams_slot", "ams_mapping")
+
+
+def _print_arguments(args: dict) -> dict:
+    """透传引擎扩展参数，防止同一个选项在两处出现时静默覆盖。"""
+    extra = args.get("arguments")
+    if extra is not None and not isinstance(extra, dict):
+        raise ToolError("arguments 必须是对象")
+    eng = {k: v for k, v in (extra or {}).items() if v is not None}
+    for key, value in args.items():
+        if key in ("job_id", "arguments", "confirm") or value is None:
+            continue
+        if key in eng and eng[key] != value:
+            raise ToolError(f"{key} 与 arguments.{key} 不一致，请只提供一组参数。")
+        eng[key] = value
+    if "ams_mapping" in eng and "ams_slot" in eng:
+        raise ToolError("ams_slot 与 ams_mapping 只能选一个。")
+    if "ams_slot" in eng and (type(eng["ams_slot"]) is not int or not 0 <= eng["ams_slot"] <= 15):
+        raise ToolError("预检和起打的 ams_slot 只接受 AMS 0–15，外挂 254/255 请用 ams_mapping。")
+    if "ams_mapping" in eng:
+        mp = eng["ams_mapping"]
+        if not isinstance(mp, dict) or not mp or any(
+                not re.fullmatch(r"[1-9][0-9]*", str(k)) or type(v) is not int or
+                not (0 <= v <= 15 or sync.is_external(v)) for k, v in mp.items()):
+            raise ToolError('ams_mapping 应为从 1 开始的耗材编号到整数槽位的映射，例如 {"1":254}。')
+        eng["ams_mapping"] = {str(k): v for k, v in mp.items()}
+    if "plate" in eng and (type(eng["plate"]) is not int or eng["plate"] < 1):
+        raise ToolError("预检和起打请指定从 1 开始的单个盘号。")
+    if "file" in eng and (not isinstance(eng["file"], str) or not eng["file"].strip()):
+        raise ToolError("file 必须是预检使用的非空文件路径。")
+    if "preview_id" in eng:
+        if not _valid_preview_id(eng["preview_id"]):
+            raise ToolError("preview_id 必须是预检返回的非空字符串。")
+        eng["preview_id"] = eng["preview_id"].strip()
+    return eng
+
+
+def _prepare_print(cfg: dict, args: dict, *, preflight: bool) -> tuple[dict | None, dict]:
+    """锁内准备任务和引擎参数。开始新预检时，先撤销同一任务的旧记录。"""
+    job_id = args.get("job_id")
+    if job_id is None:
+        return None, _print_arguments(args)
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise ToolError("job_id 必须是非空任务 ID。")
+    job = J.load(cfg, job_id)
+    if not job or job.get("job_id") != job_id or job.get("status") != "sliced":
+        raise ToolError(f"job {job_id!r} 不存在或尚未完成切片和审查。")
+    if preflight:
+        history = job.setdefault("print", {})
+        if "preflight" not in history or history["preflight"] is not None:
+            history["preflight"] = None
+            J.save(cfg, job)
+    eng = _print_arguments(args)
+    report = job.get("report") or {}
+    review = report.get("review") or {}
+    if report.get("status") == "error" or review.get("ok") is False or review.get("errors"):
+        raise ToolError(f"job {job_id!r} 切片审查未通过，请处理 report.review.errors 后重新切片。")
+    settings = job.get("settings") or {}
+    for audit in (settings.get("nozzle_audit"), report.get("nozzle_audit")):
+        if audit and audit.get("ok") is False:
+            raise ToolError(f"job {job_id!r} 喷嘴配置核对失败，请重新切片。")
+    art = job.get("artifacts") or {}
+    if not art.get("gcode_3mf"):
+        raise ToolError(f"job {job_id!r} 缺少 .gcode.3mf 产物记录，无法打印。")
+    path = C.jobs_dir(cfg) / job_id / art["gcode_3mf"]
+    if eng.setdefault("file", str(path)) != str(path):
+        raise ToolError("file 与 job_id 对应的切片文件不一致。请使用同一任务的文件。")
+    if not path.is_file():
+        raise ToolError("切片文件不存在，请重新切片并预检。")
+    # 有摘要的任务在两次交给引擎之前都复核文件，避免预检后同名产物被替换。
+    if art.get("gcode_3mf_sha256"):
+        try:
+            if S._sha256(path) != art["gcode_3mf_sha256"]:
+                raise ToolError("切片文件已被修改，请重新切片并预检。")
+        except OSError as exc:
+            raise ToolError(f"无法读取切片文件，请重新切片。{exc}") from exc
+    return job, eng
+
+
+def _job_options(cfg: dict, job: dict, eng: dict) -> None:
+    """将已核对的打印机、盘号和完整耗材映射带入预检。"""
+    key = job.get("printer")
+    if key:
+        printer = ((cfg.get("printers") or {}).get(key) or {}).get("engine_id") or key
+        if eng.get("printer", key) not in (key, printer):
+            raise ToolError("printer 与切片任务的打印机不一致，请先按目标打印机重新切片。")
+        eng["printer"] = printer
+    plate = (job.get("settings") or {}).get("plate")
+    if plate == 0 and "plate" not in eng:
+        raise ToolError("本任务切了全部盘，请用 plate 指定要打印的盘号。")
+    if plate and eng.setdefault("plate", plate) != plate:
+        raise ToolError("plate 与切片任务盘号不一致。")
+    entries = (job.get("artifacts") or {}).get("plate_gcode_entries")
+    if entries is not None or plate == 0:
+        if f"Metadata/plate_{eng.get('plate', 1)}.gcode" not in (entries or []):
+            raise ToolError("所选盘没有可用的 G-code，请核对 plate 或重新切片。")
+    mapping = (job.get("report") or {}).get("ams_mapping")
+    if mapping:
+        norm = {str(k): int(v) for k, v in mapping.items()}
+        specified = {"1": eng["ams_slot"]} if "ams_slot" in eng else eng.get("ams_mapping")
+        if specified is not None and specified != norm:
+            raise ToolError("槽位与切片核对的 ams_mapping 不一致，请按新槽位重新切片。")
+        if specified is None:
+            if len(norm) == 1 and 0 <= norm.get("1", -1) <= 15:
+                eng["ams_slot"] = norm["1"]
+            else:
+                eng["ams_mapping"] = norm
+
+
+def _run_preflight(cfg: dict, eng: dict) -> dict:
+    try:
+        out = _engine_call(cfg, "preflight_print", eng)
+        pv = _extract_preview_id(out)
+        if not pv:
+            detail = str(out.get("text") or out.get("structured") or "")[:600]
+            raise ToolError("预检失败或未返回有效的 preview_id。请检查引擎返回并重新预检，不能起打。" + detail)
+    except ToolError as exc:
+        if any(sync.is_external(v) for v in eng.get("ams_mapping", {}).values()) and (
+                "external" in str(exc).lower() or "外挂" in str(exc)):
+            raise ToolError(f"{exc}\n提示：云引擎只从 vir_slot 读取外挂料盘，可能误判仅上报 vt_tray 的机型。"
+                            "请用 bambu_status 的 spools.external 核实装料情况。") from exc
+        raise
+    out["preview_id"] = pv
+    if "__content__" in out:
+        out["structured"] = {**(out.get("structured") or {}), "preview_id": pv}
+    return out
 
 
 def t_preflight(cfg: dict, args: dict) -> dict:
-    eng_args = dict(args.get("arguments") or {})
-    for k, v in args.items():
-        if k in ("job_id", "arguments") or v is None:
-            continue
-        eng_args.setdefault(k, v)
     material = ""
-    if args.get("job_id"):
-        job = J.load(cfg, str(args["job_id"]))
-        if not job or job.get("status") != "sliced":
-            raise ToolError(f"job {args['job_id']!r} 不存在或未切片成功")
-        eng_args.setdefault("file", _job_gcode_file(cfg, job))
-        # 切片时若已核对出槽位映射，默认带上（多色/指定槽位时不用重复猜）。
-        # 外挂料盘（254/255）或映射不止一项时用 ams_mapping；云引擎的 ams_slot 只接受 0–15。
-        mapping = ((job.get("report") or {}).get("ams_mapping") or {})
-        if mapping and "ams_slot" not in eng_args and "ams_mapping" not in eng_args:
-            norm = {str(k): int(v) for k, v in mapping.items()}
-            if len(norm) == 1 and norm.get("1") is not None and 0 <= norm["1"] <= 15:
-                eng_args["ams_slot"] = norm["1"]
-            else:
-                eng_args["ams_mapping"] = norm
-        names = (job.get("settings") or {}).get("filament_presets") or []
-        if names:
-            material = str(names[0]).split(" @")[0].split()[-1] if " " in str(names[0]) else ""
-    try:
-        out = _engine_call(cfg, "preflight_print", eng_args)
-    except ToolError as exc:
-        msg = str(exc)
-        ext_used = any(sync.is_external(v) for v in (eng_args.get("ams_mapping") or {}).values()) \
-            if isinstance(eng_args.get("ams_mapping"), dict) else False
-        if ext_used and ("external" in msg.lower() or "外挂" in msg):
-            raise ToolError(
-                msg + "\n提示：云引擎 preflight 只从状态里的 vir_slot 读外挂料盘（X/H/P2 系列）；"
-                      "如果这台机器只在 vt_tray 上报外挂料盘（A1/P1 等），引擎会误判为外挂没装料。"
-                      "bambu_status 的 spools.external 能看到本工具解析到的外挂料盘；"
-                      "这种情况可先用 AMS 槽位打印，或改用 bambu_engine_call 走引擎原生命令。") from exc
-        raise
-    pv = _extract_preview_id(out)
-    if pv:
-        if isinstance(out, dict) and "__content__" not in out:
-            out.setdefault("preview_id", pv)
-        # 落盘到 job.json：后续 bambu_print 即使没显式带 preview_id 也能取回，并按 preflight 的槽位映射起打
-        if args.get("job_id"):
-            job = J.load(cfg, str(args["job_id"]))
-            if job:
-                job.setdefault("print", {})["preflight"] = {
-                    "preview_id": pv, "at": sync.now_text(),
-                    "ams_slot": eng_args.get("ams_slot"),
-                    "ams_mapping": eng_args.get("ams_mapping"),
-                    "file": eng_args.get("file"),
-                }
-                J.save(cfg, job)
-    return _attach_wiki(cfg, out, "preflight", printer=args.get("printer") or eng_args.get("printer"), material=material)
+    with _PRINT_LOCK:
+        job, eng = _prepare_print(cfg, args, preflight=True)
+        if "preview_id" in eng or "previewId" in eng:
+            raise ToolError("预检会生成新的 preview_id，请勿传入旧的 ID。")
+        if job:
+            _job_options(cfg, job, eng)
+            names = (job.get("settings") or {}).get("filament_presets") or []
+            if names:
+                words = str(names[0]).split(" @")[0].split()
+                material = words[-1] if words else ""
+        out = _run_preflight(cfg, eng)
+        if job:
+            job["print"]["preflight"] = {"preview_id": out["preview_id"], "at": sync.now_text(),
+                                         **{k: eng.get(k) for k in _PRINT_FIELDS}}
+            J.save(cfg, job)
+    return _attach_wiki(cfg, out, "preflight", printer=job.get("printer") if job else eng.get("printer"), material=material)
 
 
 def _confirm_action(cfg: dict, args: dict, tool: str, wiki_action: str = "") -> dict:
@@ -416,44 +547,66 @@ def _is_preview_error(msg: str) -> bool:
         w in low for w in ("not found", "expired", "invalid", "unknown", "找不到", "过期", "无效", "失效"))
 
 
-_PREVIEW_HINT = ("\n提示：preview_id 只在一次 preflight_print 之后有效（由常驻引擎进程保存）。"
-                 "请立刻重新调用 bambu_preflight_print(job_id=...) 拿新的 preview_id，"
-                 "紧接着 bambu_print(preview_id=..., confirm=true)，中间不要重启服务或引擎。")
+_PREVIEW_HINT = ("\n请重新调用 bambu_preflight_print(job_id=...)，随后用同一任务的 "
+                 "bambu_print(job_id=..., preview_id=..., confirm=true)，中间不要重启服务或引擎。")
+_CHECK_STATUS = "请先用 bambu_status 检查打印机是否已收到任务，不要重复发送。"
+
+
+def _use_preflight(cfg: dict, job: dict, eng: dict) -> None:
+    history = job.setdefault("print", {})
+    pf = history.get("preflight")
+    if pf:
+        if not _valid_preview_id(pf.get("preview_id")) or not all(k in pf for k in _PRINT_FIELDS):
+            raise ToolError("旧预检记录不完整，未发送。" + _PREVIEW_HINT)
+        if eng.setdefault("preview_id", pf["preview_id"]) != pf["preview_id"]:
+            raise ToolError("preview_id 与该任务最近一次预检不一致，未发送。" + _PREVIEW_HINT)
+        if eng.get("printer") == job.get("printer") and pf.get("printer"):
+            eng["printer"] = pf["printer"]
+        for field in _PRINT_FIELDS:
+            expected = pf[field]
+            if field in eng and eng[field] != expected:
+                raise ToolError(f"{field} 与预检参数不一致，未发送。" + _PREVIEW_HINT)
+            if expected is not None:
+                eng[field] = expected
+        _job_options(cfg, job, eng)
+    elif "preflight" not in history and eng.get("preview_id"):
+        # 兼容首次通过原生引擎预检、再显式提供 preview_id 和 job_id 的调用。
+        _job_options(cfg, job, eng)
+    else:
+        raise ToolError("该任务没有可用的 preview_id，预检可能失败或已使用。" + _CHECK_STATUS + _PREVIEW_HINT)
+    # 提交前先落盘作废。即使进程退出、引擎超时或回执丢失，也不能复用这次预检。
+    history["preflight"] = None
+    history["last_attempt_at"] = sync.now_text()
+    J.save(cfg, job)
 
 
 def t_print(cfg: dict, args: dict) -> dict:
-    a = dict(args)
-    # 无论 preview_id 是显式传入还是从 job 复用，都必须把同一个 G-code 文件传给引擎。
-    # 云引擎 print_file 同时要求 file 与 preview_id；只传 preview_id 会报 file=undefined。
-    if a.get("job_id"):
-        job = J.load(cfg, str(a["job_id"]))
-        if not job or job.get("status") != "sliced":
-            raise ToolError(f"job {a['job_id']!r} 不存在或未切片成功")
-        eng_args = dict(a.get("arguments") or {})
-        eng_args.setdefault("file", _job_gcode_file(cfg, job))
-        a["arguments"] = eng_args
-        # 没显式给 preview_id 时，复用该任务上次 preflight 的 preview_id 与槽位映射。
-        if not a.get("preview_id"):
-            pf = (job.get("print") or {}).get("preflight") or {}
-            if pf.get("preview_id"):
-                a["preview_id"] = pf["preview_id"]
-                for k in ("ams_slot", "ams_mapping"):
-                    if a.get(k) is None and pf.get(k) is not None:
-                        a[k] = pf[k]
-    if not a.get("preview_id") and not (a.get("arguments") or {}).get("preview_id"):
-        raise ToolError("缺少 preview_id：先调用 bambu_preflight_print(job_id=...) 拿 preview_id，"
-                        "再立刻调用 bambu_print(job_id=..., preview_id=..., confirm=true)（引擎的 preview_id 只存在于"
-                        "同一个引擎进程内，中间不要重启服务）。")
-    try:
-        out = _confirm_action(cfg, a, "print_file", "print")
-    except ToolError as exc:
-        if _is_preview_error(str(exc)):
-            raise ToolError(str(exc) + _PREVIEW_HINT) from exc
-        raise
-    # 引擎把「preview_id 无效/过期」作为 isError 结果返回（而不是抛错）时，同样补上处理提示
-    if isinstance(out, dict) and out.get("ok") is False and _is_preview_error(out.get("text") or ""):
-        raise ToolError(str(out.get("text") or "") + _PREVIEW_HINT)
-    return out
+    _need_confirm(args)
+    with _PRINT_LOCK:
+        job, eng = _prepare_print(cfg, args, preflight=False)
+        if job:
+            _use_preflight(cfg, job, eng)
+        if not eng.get("preview_id"):
+            raise ToolError("缺少 preview_id。" + _PREVIEW_HINT)
+        if not eng.get("file"):
+            raise ToolError("缺少切片文件，请提供 job_id 或预检使用的 file。")
+        try:
+            out = _engine_call(cfg, "print_file", eng)
+        except ToolError as exc:
+            hint = _PREVIEW_HINT if _is_preview_error(str(exc)) else _CHECK_STATUS
+            raise ToolError(f"{exc}\n{hint}") from exc
+    bodies = _engine_bodies(out)
+    outcome = next((b["print_outcome"] for b in bodies if b.get("print_outcome")), None)
+    empty = not out.get("structured") and not str(out.get("text") or "").strip()
+    if empty or _failed_response(out, bodies) or outcome in ("unknown", "rejected", "not_sent"):
+        out.update(ok=False, isError=True)
+        detail = out.get("text") or str(out.get("structured") or "引擎未确认起打。")
+        hint = _PREVIEW_HINT if _is_preview_error(detail) and not outcome else _CHECK_STATUS
+        if outcome not in ("rejected", "not_sent"):
+            out["text"] = f"{detail}\n{hint}"
+            if "__content__" in out:
+                out["__content__"] = [*out["__content__"], {"type": "text", "text": hint}]
+    return _attach_wiki(cfg, out, "print", printer=job.get("printer") if job else eng.get("printer"))
 
 
 def t_pause(cfg: dict, args: dict) -> dict:
@@ -549,9 +702,25 @@ def _schema(props: dict | None = None, required: list[str] | None = None, extra:
 
 P = lambda t, d="", **kw: {"type": t, "description": d, **kw}  # noqa: E731
 
+_MW_REGION = P("string", "cn 国内站，global 国际站。链接自动识别站点，搜索或纯数字 ID 使用配置的站点（默认 cn）。",
+               enum=["cn", "global"])
+_MW_MODEL = {
+    "model": P("string", "MakerWorld 模型链接（可含打印配置）或模型 ID 字符串。优先使用搜索结果的 url。"),
+    "region": _MW_REGION,
+}
+
+_PRINT_OPTIONS = {
+    "job_id": P("string", "bambu_slice 生成的任务 ID。自动提供切片文件、打印机、盘号和已核对的槽位。"),
+    "file": P("string", "仅走引擎原生流程时填写预检用的文件路径，使用 job_id 时可省略。"),
+    "printer": P("string", "任务的打印机配置名或 engine_id，原生文件请用引擎标识。"),
+    "plate": P("integer", "从 1 开始的单盘编号。全盘切片任务必须在预检时选定一盘。", minimum=1),
+    "ams_slot": P("integer", "单色 AMS 槽位，与 ams_mapping 二选一。", minimum=0, maximum=15),
+    "ams_mapping": P("object", "耗材编号从 1 开始，值为 AMS 0–15 或外挂 254/255。"),
+}
+
 TOOLS: list[dict] = [
     {"name": "bambu_doctor", "handler": t_doctor, "inputSchema": _schema(),
-     "description": "环境自检：Bambu Studio 定位、预设、xvfb、云引擎、云电脑配置。任何调用失败先跑它。"},
+     "description": "检查 Bambu Studio、预设、xvfb、云引擎和 MakerWorld 两站下载配置。不会验证账号登录状态。"},
     {"name": "bambu_printers", "handler": t_printers, "inputSchema": _schema(),
      "description": "列出已配置的打印机（key、型号、默认工艺/耗材预设）。可选的 printer key 通常是 x2d / a1。"},
     {"name": "bambu_list_presets", "handler": t_list_presets, "inputSchema": _schema({
@@ -563,14 +732,26 @@ TOOLS: list[dict] = [
         "filename": P("string", "文件名（带扩展名，.stl/.3mf/.step/.obj）"),
         "content_base64": P("string", "文件内容的 base64")}, ["filename", "content_base64"]),
      "description": "把模型文件上传到云电脑的待切片目录，返回云电脑上的 path。适合 Muse 只能拿到文件内容时。"},
+    {"name": "bambu_makerworld_search", "handler": t_makerworld_search, "inputSchema": _schema({
+        "query": P("string", "模型关键词，如桌面收纳盒", minLength=1, maxLength=120),
+        "region": _MW_REGION,
+        "limit": P("integer", "本次结果条数，默认 6", minimum=1, maximum=20),
+        "offset": P("integer", "跳过前几项，默认 0", minimum=0, maximum=10000)}, ["query"]),
+     "description": "搜索 MakerWorld 模型，返回标题、作者、许可和链接。选定后将 url 作为 model 查配置或下载。"},
+    {"name": "bambu_makerworld_info", "handler": t_makerworld_info, "inputSchema": _schema(_MW_MODEL, ["model"]),
+     "description": "查看 MakerWorld 模型可选的打印配置 profiles、机型和预计用量。下载时用 instance_id 指定配置。"},
+    {"name": "bambu_makerworld_download", "handler": t_makerworld_download, "inputSchema": _schema({
+        **_MW_MODEL,
+        "instance_id": P("integer", "profiles 中的打印配置编号，区别于模型 ID。", minimum=1)}, ["model"]),
+     "description": "从 MakerWorld 下载 3MF 到云电脑，不自动切片或打印。needs_selection=true 表示尚未下载，请展示配置供用户选择。成功返回 model_path、文件摘要和可用于 bambu_slice 的 slice_args。"},
     {"name": "bambu_slice", "handler": t_slice, "inputSchema": _schema({
-        "model_path": P("string", "云电脑上的模型路径（bambu_upload_model 的返回值，或本来就放在云电脑上的文件）"),
+        "model_path": P("string", "云电脑上的模型路径，可用 bambu_upload_model 返回的 path 或 bambu_makerworld_download 返回的 model_path"),
         "model_base64": P("string", "模型内容 base64（与 filename 同传，免 upload 一步到位）"),
         "filename": P("string", "配合 model_base64 的文件名"),
         "printer": P("string", "打印机 key：x2d / a1，默认用配置的 default_printer"),
         "process": P("string", "工艺预设名，默认用该打印机的默认工艺；先用 bambu_list_presets 查"),
         "filaments": P("array", "耗材预设名列表（第 1 项=1 号槽），默认用打印机默认耗材", items={"type": "string"}),
-        "plate": P("integer", "要切的盘号，默认 1"),
+        "plate": P("integer", "默认切第 1 盘，0 切全部盘。全盘任务预检时须指定单个盘号。", minimum=0),
         "arrange": P("boolean", "自动排盘，默认 true"),
         "orient": P("boolean", "自动定向，默认 false（保持模型原朝向）"),
         "overrides": P("object", "工艺参数覆盖，如 {\"sparse_infill_density\":\"15%\",\"enable_support\":true}"),
@@ -587,24 +768,19 @@ TOOLS: list[dict] = [
         "job_id": P("string", "任务 id")}, ["job_id"]),
      "description": "查看单个任务的完整记录（输入、预设、统计、产物路径）。"},
     {"name": "bambu_status", "handler": t_status, "inputSchema": _schema({
-        "printer": P("string", "引擎里的打印机标识（add_printer 时的 id）；只有一台时可省略"),
+        "printer": P("string", "打印机配置名或 engine_id，只有一台时可省略"),
         "detailed": P("boolean", "让打印机重新推送一次完整状态（较慢但更新，默认用缓存)")}),
      "description": "实时打印状态：进度、层、剩余时间、喷嘴/热床温度、AMS 与外挂料盘耗材、错误码（走云引擎 get_status，format=json）。返回的 spools 字段已解析好：ams=已装料的 AMS 槽位、external=外挂料盘（slot 254/255，含空位）、loaded=打印机上所有装料位置（AMS+外挂）；每个位置带 brand（品牌名，如“大简”）、brand_preset（反查到的预设名）、brand_note（查不到品牌时的原因说明）。nozzle_units / nozzle_summary 是按打印机实际左右校正的喷嘴信息（extruder 1=左主喷嘴、2=右辅助喷嘴，side_label 为中文标签）；喷嘴左右以它为准，不要用引擎 markdown 里的 Right/Left extruder 标签。自动附带对应机型的 wiki 排查页。"},
     {"name": "bambu_preflight_print", "handler": t_preflight, "inputSchema": _schema({
-        "job_id": P("string", "把该任务的 .gcode.3mf 作为待打印文件传给引擎"),
-        "printer": P("string", "打印机标识"),
-        "arguments": P("object", "原样透传给引擎 preflight_print 的参数（参数名以 bambu_engine_tools 为准）")}, extra=True),
-     "description": "打印前检查（耗材匹配、槽位、用量），返回一次性 preview_id；不上传、不起打。传 job_id 时会自动带上切片时核对出的槽位映射：AMS 单槽用 ams_slot，多色或外挂料盘（254/255）用 ams_mapping（引擎的 ams_slot 不接受外挂）；preview_id 会同时记到 job.json 里。引擎会话常驻，随后单独调 bambu_print 仍能识别这个 preview_id；附带 wiki 提醒。"},
+        **_PRINT_OPTIONS,
+        "arguments": P("object", "传给引擎 preflight_print 的额外参数，不能与顶层参数冲突。")}, extra=True),
+     "description": "检查耗材、槽位和用量，不起打。优先使用 job_id，自动带入任务的文件和已核对的选项。单色 AMS 默认用 ams_slot，多色或外挂用 ams_mapping。返回一次性 preview_id，预检失败或没有有效 ID 时停止。"},
     {"name": "bambu_print", "handler": t_print, "inputSchema": _schema({
-        "confirm": P("boolean", "必须显式 true 才会起打"),
-        "preview_id": P("string", "bambu_preflight_print 返回的 preview_id（必须与 preflight 在同一次服务运行内；不传但传了 job_id 时用该 job 上次 preflight 的结果）"),
-        "job_id": P("string", "切片任务 id（可选；自动带上该 job 的 .gcode.3mf；未传 preview_id 时复用上次 preflight 的 preview_id 与槽位映射）"),
-        "printer": P("string", "打印机标识（可选）"),
-        "plate": P("integer", "盘号（可选）"),
-        "ams_slot": P("integer", "单色：AMS 槽位 0=A1 … 15=D4；外挂料盘不能用 ams_slot，请改用 ams_mapping {\"1\":254/255}"),
-        "ams_mapping": P("object", "槽位映射 {项目耗材编号: 槽位}，必须与 preflight 一致；AMS 用 0–15，外挂料盘用 254（单喷嘴/左）或 255（右）"),
-        "arguments": P("object", "其它透传给引擎 print_file 的参数")}, ["confirm"]),
-     "description": "通过拓竹云起打已 preflight 的切片文件（走引擎 print_file）。必须 confirm=true。推荐同时传 job_id 与 preview_id：job_id 自动提供 .gcode.3mf 路径，避免引擎缺少必填 file 参数。preview_id 来自 bambu_preflight_print（同一个常驻引擎进程内有效；也可只传 job_id 复用该任务上次 preflight）。返回 print_outcome，并附带起打前该看的 wiki 提醒。"},
+        **_PRINT_OPTIONS,
+        "confirm": P("boolean", "必须获得用户明确确认并传 true 才能起打。"),
+        "preview_id": P("string", "同一引擎会话返回的一次性预检 ID。传 job_id 时可省略，复用该任务最近一次有效预检。"),
+        "arguments": P("object", "传给引擎 print_file 的额外参数，不能与顶层参数冲突。")}, ["confirm"]),
+     "description": "用户确认后使用 job_id 和 preview_id 起打，必须 confirm=true。任务自动复用预检的文件、打印机、盘号和槽位，冲突时拒绝提交。原生引擎流程须提供 file、preview_id 和一致的选项。检查 print_outcome，超时或 unknown 时先用 bambu_status 核实，不要重发。"},
     {"name": "bambu_pause", "handler": t_pause, "inputSchema": _schema({
         "confirm": P("boolean", "必须显式 true"), "printer": P("string", "打印机标识"),
         "arguments": P("object", "透传参数")}, ["confirm"]),
@@ -665,6 +841,7 @@ def _content_payload(val) -> dict:
     payload: dict = {"content": [{"type": "text", "text": text}], "isError": False}
     if isinstance(val, dict):
         payload["structuredContent"] = val
+        payload["isError"] = bool(val.get("isError"))
     return payload
 
 
@@ -702,16 +879,18 @@ def handle_jsonrpc(cfg: dict, msg: dict) -> dict | None:
             if not isinstance(arguments, dict):
                 raise ToolError("arguments 必须是对象")
             val = tool["handler"](cfg, arguments)
-            ok = True
             payload = _content_payload(val)
-        except ToolError as exc:
+            ok = not payload.get("isError")
+        except (ToolError, MW.MakerWorldError) as exc:
             ok = False
             payload = {"content": [{"type": "text", "text": f"错误：{exc}"}], "isError": True}
         except Exception as exc:  # noqa: BLE001
             ok = False
             _log_line(f"EXC {name}: {traceback.format_exc(limit=6)}")
             payload = {"content": [{"type": "text", "text": f"内部错误：{type(exc).__name__}: {exc}"}], "isError": True}
-        _log_line(f"CALL {name} ok={ok} {round(time.time() - t0, 1)}s args={json.dumps(arguments, ensure_ascii=False)[:200]}")
+        # 只记字段名，避免为日志再次序列化大模型或记录预检 ID、文件内容等参数值。
+        keys = sorted(arguments) if isinstance(arguments, dict) else []
+        _log_line(f"CALL {name} ok={ok} {round(time.time() - t0, 1)}s fields={str(keys)[:200]}")
         return {"jsonrpc": "2.0", "id": rid, "result": payload}
     if method in ("resources/list", "prompts/list"):
         key = "resources" if method.startswith("resources") else "prompts"
@@ -769,22 +948,34 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(200, {})
         return self._send_json(404, {"error": "not found"})
 
-    def do_POST(self):  # noqa: N802
-        path = urlparse(self.path).path
-        if path not in ("/mcp", "/mcp/"):
-            return self._send_json(404, {"error": "not found"})
-        if not self._authorized():
-            return self._send_json(401, {"error": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
+    def _reject_post(self, code: int, obj: dict, length: int) -> None:
+        # 未读完请求体时不能复用连接。先答复，再限时丢弃小请求体，避免 Windows 关闭时重置连接。
+        headers = {"Connection": "close"}
+        if code == 401:
+            headers["WWW-Authenticate"] = "Bearer"
+        self.close_connection = True
+        self._send_json(code, obj, headers=headers)
+        if 0 < length <= 64 * 1024:
+            try:
+                self.connection.settimeout(0.25)
+                self.rfile.read(length)
+            except OSError:
+                pass
 
+    def do_POST(self):  # noqa: N802
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
+        if urlparse(self.path).path not in ("/mcp", "/mcp/"):
+            return self._reject_post(404, {"error": "not found"}, length)
+        if not self._authorized():
+            return self._reject_post(401, {"error": "unauthorized"}, length)
         if length <= 0:
-            return self._send_json(400, {"jsonrpc": "2.0", "id": None,
-                                         "error": {"code": -32600, "message": "empty body"}})
+            return self._reject_post(400, {"jsonrpc": "2.0", "id": None,
+                                           "error": {"code": -32600, "message": "empty body"}}, length)
         if length > MAX_BODY:
-            return self._send_json(413, {"error": "payload too large"})
+            return self._reject_post(413, {"error": "payload too large"}, length)
         body = self.rfile.read(length)
         try:
             msg = json.loads(body.decode("utf-8"))

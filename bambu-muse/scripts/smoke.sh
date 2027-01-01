@@ -14,7 +14,7 @@ for p in x2d a1; do
   echo
   echo "== slice samples/cube_20mm.stl for $p =="
   "$PY" -m bambu_muse slice "$STL" --printer "$p" || {
-    echo "切片失败（$p）：看上面报错，或把 config.json / doctor 输出发我"
+    echo "切片失败（$p），请检查上方报错和 doctor 输出。请勿分享含有访问令牌的配置文件。"
     exit 1
   }
 done

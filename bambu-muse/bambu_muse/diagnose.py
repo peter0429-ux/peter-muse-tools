@@ -96,6 +96,27 @@ def report(cfg: dict) -> dict:
         "运行 scripts/install_engine.sh 安装 bambu-cloud-mcp（云上传/起打/状态/控制都靠它）；"
         "否则只能切片，不能从云电脑起打")
 
+    # MakerWorld 的公开目录无需登录。此处仅检查下载配置，不打开授权文件或连接站点。
+    mw = cfg.get("makerworld") or {}
+    for site, title in (("cn", "国内站"), ("global", "国际站")):
+        key = site + "_token_file"
+        filename = mw.get(key)
+        if filename:
+            try:
+                path = Path(filename).expanduser()
+                ready = path.is_absolute() and path.is_file() and os.access(path, os.R_OK)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                ready = False
+            detail = "已配置授权文件，未验证有效性" if ready else f"请检查 makerworld.{key} 的路径与读取权限"
+        elif site == "global":
+            ready = est["available"]
+            detail = ("使用云引擎，未验证 MakerWorld 登录状态" if ready else
+                      "未找到可用云引擎，也未配置 makerworld.global_token_file")
+        else:
+            ready = False
+            detail = "搜索和查看配置可用，下载需配置 makerworld.cn_token_file"
+        add(f"makerworld_{site}", ready, f"MakerWorld {title} · {detail}", optional=True)
+
     # jobs 目录
     try:
         jd = _config.jobs_dir(cfg)

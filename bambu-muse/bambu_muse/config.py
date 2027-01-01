@@ -36,6 +36,14 @@ DEFAULTS = {
         "timeout_s": 240,
         "env": {},
     },
+    "makerworld": {
+        "region": "cn",  # 仅用于搜索和纯数字模型 ID，分享链接按域名判断
+        "timeout_s": 30,
+        "max_mb": 256,
+        # 可选，只填授权文件路径。国际站留空时交给云引擎登录下载。
+        "cn_token_file": "",
+        "global_token_file": "",
+    },
     "jobs_dir": "~/.local/share/bambu-muse/jobs",
     "default_printer": "x2d",
     "printers": {

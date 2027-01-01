@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
 import threading
@@ -69,6 +70,7 @@ _SESSION: StdioMcpTool | None = None
 _SESSION_KEY: tuple | None = None
 
 
+@atexit.register
 def close_engine() -> None:
     """关闭常驻引擎会话（服务退出 / 测试清理用）。"""
     global _SESSION, _SESSION_KEY
@@ -101,12 +103,13 @@ class Engine:
         if _SESSION is not None and _SESSION_KEY == key and _SESSION.alive:
             return _SESSION
         if _SESSION is not None:
-            try:
-                _SESSION.__exit__(None, None, None)
-            except Exception:  # noqa: BLE001
-                pass
+            close_engine()
+        try:
+            stderr_log = _config.log_dir() / "engine-stderr.log"
+        except OSError:
+            stderr_log = None
         tool = StdioMcpTool(cmd, cwd=str(edir), env=env,
-                            stderr_log=_config.log_dir() / "engine-stderr.log",
+                            stderr_log=stderr_log,
                             connect_timeout=min(60.0, timeout or 60.0))
         tool.__enter__()
         _SESSION, _SESSION_KEY = tool, key
@@ -127,6 +130,8 @@ class Engine:
             except (EngineUnavailable, EngineTimeout) as exc:
                 close_engine()
                 raise EngineError(f"引擎调用失败：{exc}") from exc
+            except RuntimeError as exc:
+                raise EngineError(str(exc)) from exc
 
     def call(self, name: str, arguments: dict | None = None, timeout: float | None = None) -> dict:
         """调用引擎工具。复用同一个常驻引擎进程，让 preflight→print 的 preview_id 留在同一进程里。"""
