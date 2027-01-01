@@ -12,12 +12,18 @@ from pathlib import Path
 
 from . import __version__
 from . import jobs as jobs_mod
-from .presets import PresetError, PresetLibrary, pick
+from .presets import PresetError, PresetLibrary, find_user_preset_dirs, pick
 from .studio import Studio, locate, run_prefix
 
 
 class SliceError(RuntimeError):
     pass
+
+
+def user_dirs_from_cfg(cfg: dict) -> list[Path]:
+    """Studio 用户自建预设目录（config studio.user_dir 或自动探测）。"""
+    extra = str((cfg.get("studio") or {}).get("user_dir") or "").strip()
+    return find_user_preset_dirs(extra)
 
 
 def load_env(cfg: dict) -> tuple[Studio, PresetLibrary]:
@@ -26,7 +32,7 @@ def load_env(cfg: dict) -> tuple[Studio, PresetLibrary]:
         raise SliceError(
             "找到 Bambu Studio 可执行文件，但没找到它的 BBL 预设目录（resources/profiles/BBL）。"
             f"二进制：{studio.binary}。请在 config.json 的 studio.resources 里填 Studio 的 resources 目录。")
-    return studio, PresetLibrary(studio.profiles_dir)
+    return studio, PresetLibrary(studio.profiles_dir, user_dirs=user_dirs_from_cfg(cfg))
 
 
 def _sha256(path: Path) -> str:
@@ -60,6 +66,66 @@ def _apply_overrides(config: dict, overrides: dict | None) -> dict:
     for k, v in (overrides or {}).items():
         out[str(k)] = _coerce(v)
     return out
+
+
+def _string_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    return [v.strip() for v in str(value).split(";") if v.strip()]
+
+
+def _patch_plate_filament_maps(path: Path, filament_map: list[str]) -> None:
+    """把项目级耗材→喷嘴映射同步到每个盘，避免盘级 Auto For Flush 覆盖项目设置。"""
+    tmp = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(path, "r") as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            data = src.read(info.filename)
+            if info.filename == "Metadata/model_settings.config":
+                try:
+                    root = ET.fromstring(data)
+                    for plate in root.findall("plate"):
+                        for key, value in (("filament_map_mode", "Manual"),
+                                           ("filament_maps", " ".join(filament_map))):
+                            node = plate.find(f"metadata[@key='{key}']")
+                            if node is None:
+                                node = ET.SubElement(plate, "metadata", {"key": key})
+                            node.set("value", value)
+                    data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                except (ET.ParseError, TypeError):
+                    pass
+            dst.writestr(info, data)
+    tmp.replace(path)
+
+
+def _audit_nozzle_config(path: Path, machine_cfg: dict) -> dict:
+    """读取最终 3MF，确认喷嘴流量与耗材映射确实写进了产物，而不只是存在于 job.json。"""
+    expected_flows = _string_list(machine_cfg.get("nozzle_volume_type") or machine_cfg.get("default_nozzle_volume_type"))
+    expected_map = _string_list(machine_cfg.get("filament_map"))
+    audit = {"ok": True, "expected_nozzle_volume_type": expected_flows,
+             "expected_filament_map": expected_map, "problems": []}
+    try:
+        with zipfile.ZipFile(path) as zf:
+            raw = zf.read("Metadata/project_settings.config")
+            try:
+                project = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                root = ET.fromstring(raw)
+                project = {m.attrib.get("key"): m.attrib.get("value") for m in root.findall("metadata")}
+            actual_flows = _string_list(project.get("nozzle_volume_type"))
+            actual_map = _string_list(project.get("filament_map"))
+            audit["nozzle_volume_type"] = actual_flows
+            audit["filament_map"] = actual_map
+            audit["filament_map_mode"] = project.get("filament_map_mode")
+            if expected_flows and actual_flows != expected_flows:
+                audit["problems"].append(f"nozzle_volume_type 导出为 {actual_flows}，预期 {expected_flows}")
+            if expected_map and actual_map != expected_map:
+                audit["problems"].append(f"filament_map 导出为 {actual_map}，预期 {expected_map}")
+    except (KeyError, OSError, zipfile.BadZipFile, ET.ParseError) as exc:
+        audit["problems"].append(f"无法读取 3MF 喷嘴配置：{exc}")
+    audit["ok"] = not audit["problems"]
+    return audit
 
 
 def _parse_slice_info(zf: zipfile.ZipFile) -> dict:
@@ -183,9 +249,14 @@ def slice_model(
     arrange: bool = True,
     orient: bool = False,
     overrides: dict | None = None,
+    machine_overrides: dict | None = None,
     job_prefix: str = "slice",
 ) -> dict:
-    """把 model_path 切成一盘 .gcode.3mf，返回并落盘 job 记录。"""
+    """把 model_path 切成一盘 .gcode.3mf，返回并落盘 job 记录。
+
+    overrides 覆盖工艺预设；machine_overrides 覆盖机型预设（如按打印机实际喷嘴设置的
+    nozzle_volume_type / default_nozzle_volume_type，以及耗材→挤出机的 filament_map）。
+    """
     printer_key = printer or cfg.get("default_printer") or "x2d"
     printers = cfg.get("printers") or {}
     if printer_key not in printers:
@@ -206,7 +277,7 @@ def slice_model(
     fil_names = filaments or [pconf["filament_preset"]]
     fil_names = [_resolve_name(lib, "filament", f) for f in fil_names]
 
-    machine_cfg = lib.resolve("machine", machine_name)
+    machine_cfg = _apply_overrides(lib.resolve("machine", machine_name), machine_overrides)
     process_cfg = _apply_overrides(lib.resolve("process", process_name), overrides)
     fil_cfgs = [lib.resolve("filament", f) for f in fil_names]
 
@@ -288,6 +359,12 @@ def slice_model(
         if final_path.exists():
             final_path.unlink()
         out_3mf.replace(final_path)
+        explicit_map = _string_list(machine_cfg.get("filament_map"))
+        if explicit_map:
+            _patch_plate_filament_maps(final_path, explicit_map)
+        nozzle_audit = _audit_nozzle_config(final_path, machine_cfg)
+        if not nozzle_audit["ok"]:
+            raise SliceError("切片产物喷嘴配置核对失败：" + "；".join(nozzle_audit["problems"]))
         for g in jdir.glob("plate_*.gcode"):
             try:
                 g.unlink()
@@ -312,6 +389,8 @@ def slice_model(
                 "arrange": bool(arrange),
                 "orient": bool(orient),
                 "overrides": {str(k): _coerce(v) for k, v in (overrides or {}).items()},
+                "machine_overrides": {str(k): v for k, v in (machine_overrides or {}).items()},
+                "nozzle_audit": nozzle_audit,
             },
             "artifacts": {
                 "gcode_3mf": final_name,

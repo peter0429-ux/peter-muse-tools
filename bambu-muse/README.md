@@ -1,6 +1,6 @@
 # bambu-muse
 
-**给 Muse 用的拓竹 3D 打印工具**：部署在装了 Linux 版 Bambu Studio 的云电脑上，Muse 通过一个带令牌的 MCP 端点远程调用它，完成 **同步打印机 → 切片 → 检查/修正 → 预览卡片 → 派发 → 起打 → 看状态/暂停/继续/停止**。打印机保持云模式（不用开「仅局域网 + 开发者模式」），**Bambu Handy 照常可用**。切片时会自动核对打印机上的 AMS 耗材，生成带预览图的检查卡片，并实时查一遍拓竹官方 Wiki。
+**给 Muse 用的拓竹 3D 打印工具**：部署在装了 Linux 版 Bambu Studio 的云电脑上，Muse 通过一个带令牌的 MCP 端点远程调用它，完成 **同步打印机 → 切片 → 检查/修正 → 预览卡片 → 派发 → 起打 → 看状态/暂停/继续/停止**。打印机保持云模式（不用开「仅局域网 + 开发者模式」），**Bambu Handy 照常可用**。切片时会自动核对打印机上的 AMS 与外挂料盘耗材，生成带预览图的检查卡片，并实时查一遍拓竹官方 Wiki。
 
 > 需求原话："做一个 muse 工具部署在云电脑上，让 muse 可以使用电脑上安装的 Linux 版本的拓竹 studio 进行切片、打发、起打等操作，从云接到打印机"。"打发"按"派发"理解。
 
@@ -10,38 +10,71 @@
 
 | 环节 | 实现方式 | 状态 |
 |---|---|---|
-| 切片前同步打印机 | 云引擎 `get_status`（JSON）→ 解析 AMS 各槽材料/颜色/余量、喷嘴直径；与切片要用的耗材预设、机型喷嘴逐项核对 | ✅ 已实测（用假引擎的实时状态结构，见 §9）；真实引擎待云电脑确认 |
+| 切片前同步打印机 | 云引擎 `get_status`（JSON）→ 解析 AMS 各槽与外挂料盘（slot 254/255，`vir_slot` 与 `vt_tray` 都读）的材料/子类型/**filament_id（tray_info_idx，品牌型号）**/颜色/余量/**喷嘴温度范围（nozzle_temp_min/max，仅展示）**、喷嘴直径与**流量类型（标准/高流量）**；品牌按 `filament_id` 反查本机预设（含用户自建预设目录）显示品牌名；与切片要用的耗材预设、机型喷嘴逐项核对。`auto_fix` 可对齐喷嘴/挤出机、按槽位换耗材预设；显式槽位材料不符也自动换预设且保持槽位不变（v0.6.2）；X2D/H2D 按 physical id 1=左、0=右重排为 Studio 顺序（v0.6.4） | ✅ 已实测（用假引擎的实时状态结构，见 §9）；真实引擎待云电脑确认 |
 | 切片（STL/3MF/STEP/OBJ → `.gcode.3mf`） | 直接调云电脑上的 `bambu-studio` 命令行（无桌面时套 `xvfb-run`）；自动展开 Studio 自带预设的 `inherits/include` 继承链 | ✅ 已实测（见 §9） |
 | 预计时间 / 耗材克数 / 各槽用料 | 解析切片产出的 `result.json` + `slice_info.config` | ✅ 已实测 |
-| 切片后检查 + 自动修正 | 从 3mf 取盘面预览图；检查越界/空盘/超高/悬垂无支撑/切片器警告/耗时/耗材统计；能修的自动改（AMS 材料不符→换预设；越界且未排盘→开启排盘重切）并记录 changes | ✅ 已实测 |
-| 检查卡片 | 每个切片任务生成 `card.html`：预览图、预计时间/耗材/层高/喷嘴、耗材与 AMS 匹配表、同步结果、自动修正、错误与警告、检查明细、Wiki 参考 | ✅ 已实测（含浏览器截图检查） |
+| 切片后检查 + 自动修正 | 从 3mf 取盘面预览图（没有时自动软件渲染兜底）；检查越界/空盘/超高/悬垂无支撑/切片器警告/耗时/耗材统计；能修的自动改（打印机实际材料（AMS 或外挂料盘）不符→换预设；越界且未排盘→开启排盘重切）并记录 changes | ✅ 已实测 |
+| 检查卡片 | 每个切片任务生成 `card.html`：首屏只放重要信息（预览图、预计时间/耗材/层高/喷嘴、同步速览、自动修正、错误与警告），耗材匹配表 / 完整同步 / 检查明细 / Wiki 参考折叠展示，点开再看 | ✅ 已实测（含浏览器截图检查） |
 | 拓竹 Wiki | 每次切片 / 预检 / 起打 / 暂停继续停止 / 状态 自动实时搜一遍 wiki.bambulab.com 并读 1–2 篇（JSON 缓存正文 7 天）；另给 Muse 两个 wiki 查询工具 | ✅ 已实测（真实访问 wiki） |
 | 派发到打印机（云上传） | 云引擎（开源项目 `bambu-cloud-mcp`）加载 **Bambu Studio 自带的网络插件**，走 Studio 自己的云通道 | ⚠️ 依赖引擎，见 §6 |
-| 起打 | 同上：引擎 `preflight_print` 拿一次性 `preview_id` → `print_file` 经拓竹云下发 | ⚠️ 见 §6 |
-| 状态 / 相机 / 历史 / 暂停继续停止 | 引擎 `get_status` 等工具，本工具透传；返回里附 `wiki` 建议 | ⚠️ 暂停/继续/停止在云模式下对 Studio 版本敏感，见 §6.4 |
+| 起打 | 同上：引擎 `preflight_print` 拿一次性 `preview_id` → `print_file` 经拓竹云下发。引擎进程常驻复用，`preview_id` 记在 `job.json`；`bambu_print(job_id=..., preview_id=..., confirm=true)` 会自动带入该 job 的 `.gcode.3mf`（v0.6.3），只传 `job_id` 也可复用上次 preflight | ⚠️ 见 §6 |
+| 状态 / 相机 / 历史 / 暂停继续停止 | 引擎 `get_status` 等工具，本工具透传；`bambu_status` 额外返回解析好的 `spools`（AMS 已装槽位 + 外挂料盘 254/255）和 `nozzle_units`（左右喷嘴直径与流量类型）；返回里附 `wiki` 建议 | ⚠️ 暂停/继续/停止在云模式下对 Studio 版本敏感，见 §6.4 |
 | 网格修复、完整视觉评审、自动换支撑 | 不做：审查只覆盖上面能验证的项；`enable_support` 等工艺改动只会作为警告建议，不会偷偷改 | ❌ |
 
-### 1.1 一次切片的完整流程（v0.2.0）
+### 1.1 一次切片的完整流程（v0.2.0 起，v0.3.0 加入外挂料盘）
 
 ```
 bambu_slice
-  ① 同步打印机：引擎 get_status → 解析 AMS 槽位 / 喷嘴（离线或没装引擎 → 记一条警告，仍可切片）
-  ② 核对耗材：切片预设的材料（PLA/PETG/ABS…）必须和 AMS 里某一槽对得上
-       · 对得上 → 记下 ams_mapping（耗材编号 → AMS 槽位），起打时自动复用
-       · 对不上但 AMS 只装了一种材料、且本机有匹配预设 → 自动换预设并记入 changes
+  ① 同步打印机：引擎 get_status → 解析 AMS 槽位 / 外挂料盘（254/255）/ 喷嘴（离线或没装引擎 → 记一条警告，仍可切片）
+  ② 核对耗材：切片预设的材料（PLA/PETG/ABS…）必须和打印机上某个装料位置（AMS 或外挂料盘）对得上
+       · 对得上 → 记下 ams_mapping（耗材编号 → 槽位 0–15 或 254/255），起打时自动复用
+      · 对不上但打印机上只装了一种材料、且本机有匹配预设 → 自动换预设并记入 changes
+        （材料/子类型一致优先；支持 `@Bambu Lab <机型>` 与 `@BBL <机型>` 后缀）
+      · 显式指定槽位（如 --ams-slot 254）但材料不符 → auto_fix 按该槽位实际耗材换预设，保持槽位不变（v0.6.2）
+       · 预设的 filament_id 与槽位上报的 filament_id（tray_info_idx）不同 → auto_fix 按该槽位型号自动换成同型号预设
+         （如用户自建的“大简 PETG HF”，含用户预设目录）；本机没有该型号预设时退回按材料/子类型选并给
+         `filament_id_unverified` 警告（不拦）；auto_fix=false 时拦截（品牌/型号不符）
+       · 双喷嘴：喷嘴流量（标准/高流量）或耗材所在喷嘴与机型配置不一致 → 拦截；
+         auto_fix 会自动覆盖 nozzle_volume_type / filament_map 并记入 changes（v0.6.0，防 05FE_803C 暂停）
        · 在线但对不上又修不了 → 不切片，返回逐条原因
   ③ 切片（Bambu Studio CLI）
   ④ 审查：越界（可自动 arrange 重切一次）/ 空盘 / 超高 / 悬垂面无支撑（仅 STL）/ 切片器 warning / 耗时 / 耗材统计
-  ⑤ 取预览图：3mf 里的 Metadata/plate_N.png → jobs/<id>/preview.png
+  ⑤ 取预览图：3mf 里的 Metadata/plate_N.png → jobs/<id>/preview.png；
+     没有（Linux 无头 Studio 缺 OpenGL 时不写缩略图）→ 用输入模型软件渲染兜底，来源记在 report.preview.source
   ⑥ 实时查 Wiki：机型首次打印页 + 对应耗材指南页（filament/pla、filament/petg…）
   ⑦ 生成卡片：jobs/<id>/card.html（自包含单文件）+ job.json 的 report
 ```
 
-**返回给 Muse 的内容**：`structuredContent`（同 `jobs/<id>/job.json` 的 `report`，含 `sync / changes / review.errors / review.warnings / review.checks / wiki / ams_mapping / card`）+ 一段 JSON 文本 + **PNG 预览图**（MCP `image` 内容块，直接在对话里展示）。卡片摘要也在 `summary_markdown` 里。
+**打印机耗材型号核对（v0.5.0 起；v0.5.1 起去掉温度核对）**：
+- 拓竹屏幕上“编辑耗材”里设的耗材信息会随状态上报：`nozzle_temp_min`/`nozzle_temp_max`（如 PETG HF 220–270℃）和 `tray_info_idx`（即耗材的 `filament_id`，如 `GFA00`=Bambu PLA Basic、`GFG02`=Bambu PETG HF、`GFG99`=Generic PETG；AMS 槽位和外挂料盘都有，但外挂料盘常为空 = 没填品牌）。
+- 这些字段会解析进快照（`bambu_status.spools.*.filament_id/temp_min/temp_max`、`report.sync.*.filament_id`、`filament_checks[].actual_filament_id / expected_filament_id / filament_id_match`；`printer_temp`/`preset_temp` 仍保留但只用于展示）。
+- **`filament_id` 核对**：预设的 `filament_id` 与槽位上报的 `filament_id` 都可见且不相等 → `filament_id_mismatch`，**拦截切片**（品牌/型号不符）。任一方没上报（例如外挂料盘没填品牌）或自定义预设用的是本机生成的非 `GF…` 编号 → 这一项记为“无法比较”，不误拦（也不再有温度兜底）。
+- **温度范围不参与核对（v0.5.1 起去掉）**：打印机槽位设置的 `nozzle_temp_min/max` 与预设的 `nozzle_temperature_range_low/high` 仍会解析并在状态/卡片里展示，但不再拦截、不产生警告。原因：同一卷料在打印机“编辑耗材”里设的范围和 Studio 预设经常不同（实测大简 PETG HF 打印机 220–270℃、预设 230–270℃），且不同品牌预设温度常常一样，拿温度拦切片会误伤；v0.4.0 的 `temp_range_diff` 警告与 v0.5.0 的 `temp_range_mismatch` 拦截都已移除。
+- 自动换预设时优先挑 `filament_id` 与槽位一致的预设；不再按温度范围加权（v0.5.1 起）。
+- 被拦时按报错换用与槽位一致的预设（`bambu_list_presets` 可查），或把打印机槽位的耗材改成与预设一致；确认无误要用 `sync=false` 跳过核对需先征得用户同意。
+
+**用户自建预设 / 品牌名 / 外挂余量 / 喷嘴左右（v0.6.1）**：
+- **用户自建预设也进预设库**：`PresetLibrary(profiles_dir, user_dirs=…)` 除 Studio 自带 `resources/profiles/BBL` 外，还索引用户预设目录（Linux `~/.config/BambuStudio/user/<uid>`、Flatpak `~/.var/app/com.bambulab.BambuStudio/{config,data}/BambuStudio/user/<uid>`、Windows `%APPDATA%/BambuStudio/user/<uid>`；也可在 config 的 `studio.user_dir` 指定）。`origin()` 区分 `system`/`user`；`bambu_list_presets` 返回 `user_presets`（全部用户自建预设，不受 query 过滤）/`user_count`/`user_dirs`，`presets` 上限 120；`doctor` 的 `preset_index` 显示用户预设数量，并新增 `user_presets` 项列出扫描到的目录。
+- **品牌名反查**：`sync.resolve_filament_brand(lib, filament_id)` 按槽位 `filament_id`（`tray_info_idx`）在本机预设里找同 ID 预设 → `brand`（如“大简”）、`brand_preset`（如 `大简 PETG HF @Bambu Lab X2D 0.4 nozzle`）、`brand_source`、`brand_note`；`attach_brands()` 把结果写到快照里每个已装料槽位（AMS + 外挂）。`bambu_status.spools.*`、`report.sync.trays/external`、`filament_checks[].actual_brand/actual_brand_preset/actual_brand_note`、卡片 chip / 匹配表、摘要都显示品牌名；查不到（例如 255 上报 `GFZZ99` 而本机没有该预设）时 `brand_note` 写明原因，卡片显示「品牌未识别：…」。
+- **外挂余量 0 不再误报**：`vir_slot`/`vt_tray` 的 `remain` 为 0 / -1 / 缺省时一律当未知（`None`），不触发 `low_filament` 0% 警告；AMS 的 0% 仍当“空了”提醒。
+- **喷嘴左右统一**：`nozzle_units[]` 每项加 `side_label`（`左主喷嘴` / `右辅助喷嘴`），新增 `nozzle_summary`（如「左主喷嘴 0.4mm 标准 · 右辅助喷嘴 0.4mm 高流量」）；`bambu_status` 顶层与 `spools`、`report.sync`、卡片（「左主 … · 右辅 …」）、摘要共用这一份。X2D/H2D 的 MQTT physical id 是 **1=左、0=右**，而 Studio 切片数组是 **index 0=左、index 1=右**；v0.6.4 起先按 physical id 重排，再生成 Studio 配置。`bambu_status` / `bambu_engine_call(get_status)` 会把引擎 markdown 的 `**Nozzles:**` 段替换成统一后的中文说明，避免把物理编号和切片数组顺序混用。
+- **auto_fix 处理 `filament_id_mismatch`**：按槽位 `filament_id` 调 `find_preset_for_material` 找同型号预设（用户预设 +10 分优先）并记 `filament_auto_switch`；如果本机没有任何预设带这个 `filament_id`，把 `filament_id_mismatch` 降级为 `filament_id_unverified` 警告（`filament_checks[].filament_id_match=null`）继续切片，不再直接拦。
+
+**双喷嘴流量类型与耗材所在喷嘴对齐（v0.6.0 起，防 `05FE_803C` 暂停）**：
+- X2D/H2D/H2C 这类双喷嘴机型，打印机上报的喷嘴流量类型（标准 / 高流量 / TPU 高流量 / E3D 高流量）和耗材接在哪一侧喷嘴必须与切片机型配置一致，否则起打后打印机会暂停并报 `05FE_803C`（左/右喷嘴设置与切片文件不一致）。
+- `sync.parse_status` 从 `device.nozzle.info[]` 解析每个喷嘴的直径与流量类型（固件编码 `HS01`=标准硬化钢、`HH01`=高流量硬化钢、`HU01`=TPU 高流量；也认 `flow_type`/`nozzle_volume_type` 等字段）→ `bambu_status.nozzle_units` / `report.sync.nozzle_units`。每项保留 `physical_id` / `raw_id`，但输出顺序固定为 Studio 的 **左、右**（extruder 1=左主喷嘴、2=右辅助喷嘴）；卡片和摘要显示「左主 0.4mm 高流量 · 右辅 0.4mm 标准」。
+- `sync.compare` 新增两类拦截：`nozzle_flow_mismatch`（机型配置的 `nozzle_volume_type` 与打印机实际不一致）和 `extruder_mismatch`（耗材所在槽位物理接的喷嘴与机型配置 `filament_map` 分给的喷嘴不一致；外挂 254=左、255=右，AMS 按 `extruder_ams_count` 判断）。
+- `bambu_slice(auto_fix=true)` 会自动调用 `sync.plan_machine_alignment` 生成 `nozzle_volume_type` / `default_nozzle_volume_type` / `filament_map` 覆盖，写进本次切片的机型配置（`machine_overrides`，不修改预设文件），并在 `changes` 记一条 `nozzle_align`、在 `report.machine_overrides` / `report.sync.machine_overrides` 留档；卡片和摘要展示对齐后的喷嘴。`filament_map` 使用字符串数组（如 `["2"]`）并同时写 `filament_map_mode="Manual"`，避免 Studio 拒绝整数数组或导出时回退到自动映射。
+- **最终 3MF 审计（v0.6.4）**：切片成功后读取 `Metadata/project_settings.config`，核对 `nozzle_volume_type` / `filament_map` 是否真的写进产物；不一致就直接判切片失败，不把错误文件交给起打。由于 Studio 项目级 `Manual` 仍可能把盘级 `Metadata/model_settings.config` 导出成 `Auto For Flush`，工具还会把每个盘的 `filament_map_mode` / `filament_maps` 同步成手动映射；审计结果保存在 `job.settings.nozzle_audit` 与 `report.nozzle_audit`。
+- 起打侧：引擎进程改为**常驻会话**（不再每次调用新起进程），`preflight_print` 返回的 `preview_id` 只存在于引擎进程内存，现在 `bambu_preflight_print` 后可单独调 `bambu_print`；`preview_id` 还会记到 `job.json`，`bambu_print` 可只传 `job_id` 复用上次 preflight 的 `preview_id` 与槽位映射。`preview_id` 过期/无效时工具会给出「立刻重新 preflight 再 print，中间不要重启服务」的提示。
+
+**外挂料盘（slot 254/255）**：打印机上报的外挂料盘和 AMS 一起参与同步与匹配。`254` = 单喷嘴机型（如 A1）的外挂料盘，或双喷嘴机型（X2D/H2D）的左侧/副喷嘴外挂；`255` = 双喷嘴机型的右侧/主喷嘴外挂。状态字段：X/H/P2 系列在 `vir_slot[] {id:"254"/"255", tray_type, tray_sub_brands, tray_color}`，A1/P1 系列在 `vt_tray {tray_type, ...}`，两种都解析。AMS 与外挂料盘都有同材料时默认优先 AMS；预设带颜色且外挂颜色更接近时选外挂；也可以用 `ams_slot=254/255` 或 `ams_mapping={"1":254}` 明确指定。起打阶段云引擎的 `ams_slot` 只接受 0–15，**外挂料盘必须用 `ams_mapping`**（`bambu_preflight_print(job_id=...)` 会自动这样做，`report.next` 和卡片摘要里也写了对应命令）。`printers.<key>.external_spool` 设为 `off` 可让自动匹配只看 AMS（显式指定 254/255 仍有效）。
+
+**返回给 Muse 的内容**：`structuredContent`（同 `jobs/<id>/job.json` 的 `report`，含 `sync / changes / review.errors / review.warnings / review.checks / wiki / ams_mapping / preview / card`）+ 一段 JSON 文本 + **PNG 预览图**（MCP `image` 内容块，直接在对话里展示）。`report.preview.source`：`studio`（切片器缩略图）/ `render`（本工具软件渲染，卡片上标「软件渲染预览」）/ `model_3mf`（输入 3mf 自带缩略图）。卡片摘要也在 `summary_markdown` 里。
 
 **状态含义**：
 - `status=ok`：已同步且耗材一致、审查无错误无警告。
-- `status=warning`：切片可用，但有提醒（例如没同步到打印机、颜色与预设默认色不同、AMS 余量 ≤10%、悬垂面没开支撑、耗时 >12h…）——**逐条转告用户**。
+- `status=warning`：切片可用，但有提醒（例如没同步到打印机、颜色与预设默认色不同、AMS 余量 ≤10%、外挂料盘未设置材料、悬垂面没开支撑、耗时 >12h…）——**逐条转告用户**。
 - `status=error`：审查发现修不了的问题（超出可打印范围且重切仍越界、超高、空盘…）——不要起打。
 - 同步被跳过（离线/引擎不可用）时 `sync.skipped=true`，并有一条 `未能同步打印机状态` 警告。
 
@@ -61,7 +94,7 @@ bambu_slice
       │  云电脑 Linux                                │
       │  bambu-muse MCP server  :8787/mcp            │
       │   ├─ bambu_slice                              │
-      │   │    ├─ 同步：云引擎 get_status（AMS/喷嘴）   │
+      │   │    ├─ 同步：云引擎 get_status（AMS / 外挂料盘 / 喷嘴）│
       │   │    ├─ bambu-studio CLI (xvfb-run) → 3mf   │
       │   │    ├─ 审查/预览图/卡片 jobs/<id>/card.html │
       │   │    └─ 实时查 wiki.bambulab.com            │
@@ -99,9 +132,10 @@ bambu-muse/
 │   ├── studio.py                 ← 探测 Bambu Studio（PATH / AppImage / 解包 / Flatpak / Windows / xvfb）
 │   ├── presets.py                ← BBL 预设继承链展开
 │   ├── slicer.py                 ← 无头切片、产物校验、统计
-│   ├── sync.py                   ← 切片前同步打印机状态：解析 AMS/喷嘴、核对耗材、按材料挑预设
+│   ├── sync.py                   ← 切片前同步打印机状态：解析 AMS 槽位 / 外挂料盘(254/255) / 喷嘴、核对材料 / filament_id、按材料挑预设
 │   ├── review.py                 ← 切片审查：预览图提取、越界/悬垂/警告检查
-│   ├── card.py                   ← 自包含 HTML 检查卡片 + markdown 摘要
+│   ├── preview.py                ← 无缩略图时的纯标准库软件渲染预览（STL/3MF/OBJ）
+│   ├── card.py                   ← 自包含 HTML 检查卡片（重要信息常显 + 明细折叠）
 │   ├── workflow.py               ← 一次切片的完整编排（同步→切片→审查→重切→卡片→wiki）
 │   ├── wiki.py                   ← 拓竹官方 Wiki 搜索/读页/按动作自动查询 + 本地缓存
 │   ├── jobs.py                   ← jobs/<id>/ 管理
@@ -138,6 +172,8 @@ PYTHONPATH="$PWD" python3 -m bambu_muse serve
 
 **Studio 路径自动探测**顺序：`config.json` 的 `studio.bin` → PATH 里的 `bambu-studio` → 常见解包目录（`/opt/bambu-studio/squashfs-root/AppRun` 等）→ `~/Applications/*Bambu*Studio*.AppImage` → Flatpak（`flatpak run com.bambulab.BambuStudio`）→ Windows 默认目录。
 AppImage 报 FUSE 错时：`./BambuStudio.AppImage --appimage-extract`，然后把 `config.json` 的 `studio.bin` 指到解包出来的 `squashfs-root/AppRun`。
+
+**用户自建预设**：默认自动扫描 Studio 用户目录（Linux `~/.config/BambuStudio/user/<uid>`；Flatpak 在 `~/.var/app/com.bambulab.BambuStudio/config/BambuStudio/user/<uid>`）。自建预设放在别处时在 `config.json` 的 `studio.user_dir` 填那个含 `filament/` 的目录；`bambu-muse doctor` 的 `user_presets` 项会列出扫描到的目录，`bambu-muse presets --kind filament --query 大简` 能看到带 `[用户]` 标记的预设。
 
 **端口与防火墙**：默认监听 `0.0.0.0:8787`。云控制台安全组放行 TCP 8787（**最好只放行你自己的出口 IP**）。不想开公网端口就走 SSH 隧道（见 §5）。
 
@@ -195,7 +231,7 @@ curl -s http://127.0.0.1:8787/mcp -H "Authorization: Bearer <token>" -H 'Content
 bambu_engine_tools()                          # 看真实参数
 bambu_engine_call("slice_for_print", {...})    # 引擎用你的 Studio 预设切片并展示
 bambu_engine_call("preflight_print", {...})    # 检查耗材/AMS 匹配，返回 preview_id（10 分钟有效、一次性）
-bambu_print(preview_id=..., confirm=true)      # 走拓竹云上传 + 起打，看 print_outcome
+bambu_print(job_id=..., preview_id=..., confirm=true)  # job_id 自动提供 .gcode.3mf；上传 + 起打
 bambu_status(printer=...)                      # 看进度
 ```
 
@@ -218,13 +254,13 @@ bambu_status(printer=...)                      # 看进度
 |---|---|---|
 | `bambu_doctor` | 环境自检（含可选 wiki 连通性检查，显示为 `[WARN]`/`optional`） | — |
 | `bambu_printers` | 列出打印机与默认预设 | — |
-| `bambu_list_presets` | 查 Studio 预设名 | `printer`, `kind`(machine/process/filament), `query` |
+| `bambu_list_presets` | 查 Studio 预设名（含用户自建预设；返回 `presets`、`user_presets`、`user_count`、`user_dirs`） | `printer`, `kind`(machine/process/filament), `query` |
 | `bambu_upload_model` | 上传模型到云电脑 | `filename`, `content_base64` |
-| `bambu_slice` | **完整切片流程**：同步打印机核对 AMS/喷嘴 → 切片 → 审查/自动修正 → 预览图 → Wiki → 检查卡片。返回结构化报告 + PNG 预览图 | `model_path` 或 `model_base64`+`filename`；`printer`、`process`、`filaments[]`、`plate`、`arrange`、`orient`、`overrides`、`ams_slot`、`ams_mapping`、`auto_fix`(默认 true)、`sync`(默认 true)、`wiki`(默认 true) |
+| `bambu_slice` | **完整切片流程**：同步打印机核对耗材（AMS + 外挂料盘）/喷嘴 → 切片 → 审查/自动修正 → 预览图 → Wiki → 检查卡片。返回结构化报告 + PNG 预览图 | `model_path` 或 `model_base64`+`filename`；`printer`、`process`、`filaments[]`、`plate`、`arrange`、`orient`、`overrides`、`ams_slot`(0–15 或 254/255)、`ams_mapping`、`auto_fix`(默认 true)、`sync`(默认 true)、`wiki`(默认 true) |
 | `bambu_jobs` / `bambu_job` | 任务列表 / 详情（含 card 状态、changes、warnings、卡片/预览图路径） | `limit` / `job_id` |
-| `bambu_status` | 实时打印状态（引擎 `get_status`），附 `wiki` | `printer` |
-| `bambu_preflight_print` | 打印前检查，返回 `preview_id`；传 `job_id` 时自动带切片时核对出的 `ams_slot`/`ams_mapping`，附 `wiki` | `job_id` 或 `arguments{...}` |
-| `bambu_print` | 云起打（引擎 `print_file`），附 `wiki` | `confirm=true`、`preview_id`、`ams_slot`/`ams_mapping`、`arguments` |
+| `bambu_status` | 实时打印状态（引擎 `get_status`，format=json），额外返回 `spools`：`ams` / `external`(254/255) / `loaded`（每项带 `brand` / `brand_preset` / `brand_note`）、`nozzle_units`（含 `side_label`）/ `nozzle_summary`（左主/右辅），引擎 markdown 的喷嘴段会被校正；附 `wiki` | `printer`、`detailed` |
+| `bambu_preflight_print` | 打印前检查，返回 `preview_id`；传 `job_id` 时自动带切片时核对出的槽位映射（AMS 单槽→`ams_slot`；多色或外挂 254/255→`ams_mapping`），附 `wiki` | `job_id` 或 `arguments{...}` |
+| `bambu_print` | 云起打（引擎 `print_file`），传 `job_id` 自动提供 `.gcode.3mf`，附 `wiki` | `confirm=true`、`job_id`（推荐）、`preview_id`、`ams_slot`(仅 AMS 0–15)/`ams_mapping`(含外挂必须用它)、`arguments` |
 | `bambu_pause` / `bambu_resume` / `bambu_stop` | 暂停/继续/停止，附 `wiki` | `confirm=true`、`printer`、`arguments` |
 | `bambu_engine_tools` | 列出引擎全部工具及参数 | — |
 | `bambu_engine_call` | 透传调用任意引擎工具（高级/兜底）；起打/预检/状态/控制类会自动附 `wiki` | `tool`、`arguments`、控制类需 `confirm=true` |
@@ -245,6 +281,7 @@ bambu-muse slice model.stl --printer a1 --process "0.24mm Draft @BBL A1" \
     --override sparse_infill_density=15% --override enable_support=true --orient
 bambu-muse slice model.stl --no-sync --no-wiki --no-auto-fix   # 调试时跳过对应环节
 bambu-muse slice model.stl --ams-slot 2                   # 指定耗材 1 用 A3 槽
+bambu-muse slice model.stl --ams-slot 254                 # 指定耗材 1 用外挂料盘（254=单喷嘴外挂/双喷嘴左，255=右）
 bambu-muse wiki search "X2D 首次打印"                      # 搜拓竹 Wiki（--lang en/--json）
 bambu-muse wiki read zh/filament/petg                     # 读一篇文章（--max-chars）
 bambu-muse jobs
@@ -280,6 +317,93 @@ bambu-muse serve                                          # 启动 MCP HTTP 服�
 - **MCP 实测**：17 个工具；`bambu_slice` 返回 `[text, image/png]` 两个内容块（预览图可解码为有效 PNG）；`bambu_preflight_print(job_id=...)` 自动把 `ams_slot: 0` 传给引擎；`bambu_doctor` 的 wiki 检查为 optional（不通过只标 WARN，不影响 `ok`）。
 - 自动测试：`python -m unittest discover -s tests`，**33 项通过**（新增同步 8、审查 4、卡片 1、Wiki 5、工作流 3：不一致阻止切片 / 自动换预设 / 越界重切）。
 
+**v0.3.0 外挂料盘部分**：
+
+- 字段依据（读引擎 `abdel-darwish-27/bambu-cloud-mcp` 源码 + 拓竹 Fleet Hub 文档）：外挂料盘在状态里是 `vir_slot[]`（X/H/P2 系列，`id` 为 `"254"`/`"255"`）或 `vt_tray`（A1/P1 系列，无 id）；引擎的 `ams_mapping` 接受 `0–15` 或 `254`/`255`（`src/ams-mapping.ts`），`ams_slot` 只接受 `0–15`；引擎 `print_file` 把外挂转换成 `ams_mapping: -1` + `ams_mapping2: {ams_id: 254/255, slot_id: 0}` 下发。引擎 preflight 只在显式选中 254/255 时才检查外挂料盘（不会自动建议外挂）。
+- 本机实测（假引擎 + 真实 Studio 02.07.01.62）：假引擎状态里 AMS 为空、`vir_slot` 只有 `254=PETG HF 黑`，请求默认 PLA → 自动换成 `Bambu PETG HF @BBL X2D 0.4 nozzle`、真实切片成功，`ams_mapping={"1":254}`，卡片显示「外挂料盘（左）· PETG HF」「外挂」标签与自动修正说明；`bambu_status` 的 `spools.external` / `loaded` 能看到 254；`bambu_preflight_print(job_id=...)` 对外挂 job 自动改传 `ams_mapping={"1":254}`，普通 AMS 单槽仍传 `ams_slot=0`。
+- 自动测试：**42 项通过**（新增 9 项：vir_slot/vt_tray 解析、自动选外挂、AMS 优先+颜色选外挂、显式外挂空/错/正确、`external_spool=off`、非法槽位拒绝、自动换预设到外挂、MCP 状态与 preflight 映射）。
+
+**v0.3.1 预览兜底 + 卡片折叠**：
+
+- 云电脑实测卡片里出现「没有取到预览图」：Linux 无头 Bambu Studio 缺 OpenGL/EGL 时不会写 `Metadata/plate_N.png`（上游已知问题）。现在 `preview.py` 用纯标准库把输入模型（STL/3MF/OBJ）渲染成 512×512 等轴测预览（约 6 万三角面 1 秒），`report.preview.source=render`，不再报 `no_preview`；卡片折叠后总高度从约 2200px 降到约 940px（390px 宽手机屏一屏多）。
+- 自动测试：**45 项通过**（新增软件渲染 PNG、3mf 缩略图优先/3mf 几何渲染、工作流无缩略图自动兜底、折叠卡片断言）。
+
+**v0.4.0 同步打印机耗材参数（温度范围）+ 优先用户预置预设**：
+
+- 现场案例：打印机外挂料盘在屏幕上“编辑耗材”设为 PETG HF、最低 220℃ / 最高 270℃；切片卡片里用的是通用/第三方预设，参数未必和打印机一致。
+- `sync.parse_status` 现在读每个槽位（AMS + 外挂 `vir_slot`/`vt_tray`）的 `nozzle_temp_min`/`nozzle_temp_max` → `temp_min`/`temp_max`；`bambu_status.spools`、`report.sync`、卡片同步区、`filament_checks` 都带出主机参数。
+- `sync.find_preset_for_material`：机型后缀同时支持 `@BBL <model>` 与 `@Bambu Lab <model>`（原来自建预设的 `@Bambu Lab X2D 0.4 nozzle` 会被漏掉）；带子类型提示（如 `PETG HF`）并与打印机槽位温度范围一致时强加分（+6），优先用户自建预设，其次官方 / Generic。
+- `sync.compare`：预设温度范围与打印机不同（端点差 >5℃）→ `temp_range_diff` 警告（v0.5.0 曾改为 `temp_range_mismatch` 拦截；**v0.5.1 起整项温度核对已去掉**）；`filament_checks[]` 新增温度字段（现仅展示）。
+- 卡片：首屏同步速览 chip 带 `PETG HF · 220–270℃`；耗材表显示子类型与「打印机参数：220–270℃」。（“温度不同”标签已在 v0.5.1 去掉）
+- 本机实测（假引擎：AMS 空、外挂 254 = PETG HF 220–270；真实 Studio 02.07.01.62）：自动选 `Generic PETG HF @BBL X2D 0.4 nozzle`（真实 Studio 里它的温度范围正好 220–270，与打印机一致；若云电脑上有用户的 `Aliz PETG HF @Bambu Lab X2D 0.4 nozzle` 且 220–270，会优先选它）→ 真实切片 47 分 47 秒 / 3.6 g，`ams_mapping` 为 1→254，当时 `temp_match=true`（该字段 v0.5.1 已移除），卡片首屏显示 `耗材 1 → 外挂料盘（左）· PETG HF · 220–270℃ · 外挂`。
+- 自动测试：**48 项通过**（新增自定义预设温度匹配选预设、温度不一致警告、工作流优先自建预设并写卡片）。
+- 未验证（v0.4.0 当时）：真实打印机是否在 `vir_slot`/`vt_tray` 上报 `nozzle_temp_min/max`（不上报时只是没有温度核对，其它逻辑不变）；云电脑上自建预设的温度字段若与打印机设置不同，当时只会得到“温度不同”警告，不会自动改预设温度（v0.5.0 起改为拦截）。
+- 未在本机验证：真实引擎 preflight 对 `vt_tray`-only 机型（A1）是否放行外挂映射（引擎源码只读 `vir_slot`；本工具遇到该报错会追加原因提示）；真打印机的外挂云起打；双喷嘴 254/255 分别对应左/右喷嘴在实际机器上的行为；外挂料盘余量（通常 `-1`/未知，不做余量提醒）。
+
+**v0.5.1 去掉温度核对（实测大简被误拦）**：
+
+- 实测反馈：v0.5.0 装上后 Aliz 预设被温度拦下，但打印机外挂实际装的是大简（打印机“编辑耗材”选大简 PETG HF，最低 220℃/最高 270℃），大简预设是 230–270℃，同样被拦，导致两个预设都切不了。
+- 结论：打印机槽位里的 `nozzle_temp_min/max` 只是用户/厂商给的粗粒度包络，和 Studio 预设的温度范围对不上是常态（同一卷料两边填的数不同），不同品牌预设温度也常常一样，**温度不能当品牌指纹**。
+- 改动：`sync.compare` 不再做任何温度核对（无 `temp_range_mismatch`、无 `temp_range_diff` 警告），只保留材料、`filament_id`、颜色（提示）、余量（提示）、喷嘴直径核对；`filament_checks[]` 保留 `printer_temp/preset_temp` 仅作展示，去掉 `temp_match`。卡片去掉“温度超出/温度不同”标签。`sync.find_preset_for_material` 去掉温度加权与降权，只按材料/子类型/`filament_id` 选预设。
+- 自动测试：**54 项通过**（温度不再拦截、大简 220–270/230–270 与 Aliz 组合均通过、选预设不再受温度影响；保留 filament_id 相关用例）。
+
+**v0.5.0 品牌/型号 + 温度范围严格核对（防选错品牌；温度部分已被 v0.5.1 去掉）**：
+
+- 背景：外挂料盘只上报了 `PETG / 白色 / 温度 220–270℃`、没上报品牌（`tray_info_idx` 为空），同步原先只核对材料/颜色，导致预设与实际装的不是同一品牌（例如装的是大简、切片选的是 Aliz）也能通过；温度范围不同也只是警告，不拦切片。
+- `sync.parse_status`：AMS / `vir_slot` / `vt_tray` 都解析 `tray_info_idx`（兼容 `filament_id`）→ 快照 `filament_id`；`bambu_status.spools.*.filament_id`、`report.sync.trays/external[].filament_id` 都会带出。
+- `sync.compare`：① 预设 `filament_id` 与槽位 `filament_id` 都是标准 `GF…` 编号且不相等 → `filament_id_mismatch`（拦截）；任一方没上报或自定义预设是本机 `P…` 编号 → 该项记 `filament_id_match=null`（不可比，不误拦）；② 打印机槽位温度范围与预设温度范围端点差 >5℃ → `temp_range_mismatch`（拦截；**v0.5.1 已去掉**）。多槽位同材料时按「型号一致 > 颜色接近 > 子类型名 > AMS 优先」排序选槽（v0.5.1 起不再看温度）。
+- `sync.find_preset_for_material`：`filament_id` 与槽位一致 +10 分，已知不一致 -4 分（温度加权 v0.5.1 已去掉）。
+- 卡片耗材表在（理论上可能出现的）型号不一致时显示“型号不同”标签；`filament_checks[]` 新增 `expected_filament_id / actual_filament_id / filament_id_match`。
+- 自动测试：**54 项通过**（新增 filament_id 解析、型号一致/不一致/不可比/自定义编号、预设继承保留 filament_id、温度不一致拦截、自动换预设优先型号一致、工作流拦截温度/型号不符、MCP 状态带出 filament_id）。
+- 未验证：真实打印机 AMS / 外挂的 `tray_info_idx` 是否会按预期上报真实型号（外挂可能为空）；若为空则型号项跳过（v0.5.1 起温度也不再兜底）。`filament_id` 只在机内是标准 `GF…` 编号时才比较，避免把自建预设的本机编号误判成品牌不符。
+
+**v0.6.0 双喷嘴流量/挤出机对齐（防 05FE_803C 暂停）+ 常驻引擎会话（preview_id 不再丢）**：
+
+- 现场案例：X2D 双喷嘴左高流量、右标准（或耗材接在另一侧喷嘴）时，机型预设默认全标准/耗材分给左喷嘴，起打后打印机暂停并报 `05FE_803C`「左/右喷嘴设置与切片文件不一致」；以及 `bambu_preflight_print` 之后单独调 `bambu_print` 报 `preview_id` 找不到/过期（每次调用都新起引擎进程，`preview_id` 只在那个进程内存里）。
+- `sync.py`：新增 `normalize_flow` / `flow_label`（`High Flow`/`Standard`/固件编码 `HS01`/`HH01`/`HU01` 等）、`_nozzle_units_from`、`ams_unit_extruder_map` / `slot_extruder`、`plan_machine_alignment`；`parse_status` 新增 `nozzle_units[] {extruder, side, diameter, flow, type, raw_id}`；`compare` 新增 `nozzle.flow` 与 `nozzle_flow_mismatch`（标题注明会触发 `05FE_803C`）、`extruder_mismatch`（双喷嘴 + 有 `ams_mapping` 时逐个耗材核对），`filament_checks[]` 增加 `extruder` / `nozzle_side`；双喷嘴直径按左/右顺序比较（不再被排序掩盖）。
+- `slicer.py`：`slice_model(..., machine_overrides=...)` 把覆盖写进本次切片的机型配置（不写回预设文件），`job.settings.machine_overrides` 留档。
+- `workflow.py`：同步核对的 auto_fix 循环里，遇到 `nozzle_flow_mismatch` / `extruder_mismatch` 自动调用 `plan_machine_alignment` 更新覆盖并重新核对，`changes` 记 `nozzle_align`、`report.machine_overrides` 与 `report.sync.machine_overrides` 记录；`auto_fix=false` 时按新拦截文案说明怎么改 `nozzle_volume_type` / `filament_map`。
+- `card.py`：新增 `_nozzle_summary`（如「左 0.4mm 高流量 · 右 0.4mm 标准」），卡片与 `summary_markdown` 都带喷嘴速览。
+- `cloud.py` / `protocol.py`：引擎改为常驻会话（线程锁 + 存活检查 + 配置变化自动重启，`close_engine()` 清理），`preflight_print` 与 `print_file` 落在同一引擎进程；`mcpserver.py`：`_extract_preview_id` 从引擎返回取 `preview_id`，`bambu_preflight_print` 把它记进 `job.json` 的 `print.preflight`，`bambu_print(job_id=...)` 自动复用 `preview_id` / `ams_slot` / `ams_mapping`；preview 失效时追加重新 preflight 的提示；`bambu_status` 顶层与 `spools` 都返回 `nozzle_units`。
+- 自动测试：**62 项通过**（新增流量编码解析、`nozzle_units`、槽位→挤出机映射、`nozzle_flow_mismatch`/`extruder_mismatch` 与对齐后通过、`_nozzle_summary`、workflow 自动对齐写 `machine_overrides` / `nozzle_align` / 关闭 auto_fix 拦截、常驻引擎复用同 pid、preview_id 复用与失效提示等；测试用假引擎改为校验 preview_id 必须由同进程 preflight 生成）。
+- 未真机验证：真实打印机 `device.nozzle.info[].type` 是否使用 `HS01`/`HH01` 这类编码（不认时只是不做流量核对，不会误拦）；真实云引擎 preflight 返回里 `preview_id` 的具体字段名/格式（已兼容 structuredContent 与文本 JSON 两种提取方式）。
+
+**v0.6.4 修正 X2D/H2D 喷嘴左右顺序 + 最终 3MF 审计（修 `05FE-803C`）**：
+
+- 现场复现：v0.6.3 已成功提交，但打印机暂停报 `[05FE-803C] 左喷嘴设置与切片文件不一致`。卡片显示「左主标准 · 右辅高流量」，但切片文件里的左右配置仍可能反了。
+- 根因：旧代码把 MQTT `device.nozzle.info[].id` 升序直接当成 Studio 左右顺序。X2D/H2D 的 physical id 是 **0=右、1=左**，Studio 的 `nozzle_volume_type` 数组却是 **index 0=左、index 1=右**，两者相反。
+- `sync.py`：双喷嘴先按 physical id 重排为左/右，再生成 `nozzle_volume_type`；`nozzle_units` 保留 `physical_id` / `raw_id` 便于核对。`filament_map` 覆盖改为字符串数组（`["2"]`），并加 `filament_map_mode="Manual"`。
+- `slicer.py`：切片后读取最终 3MF 的 `project_settings.config` 审计喷嘴流量与耗材映射；不一致就失败，不进入预检/起打。另修补 `model_settings.config` 的盘级 `filament_map_mode=Manual` 与 `filament_maps`，防止盘级 `Auto For Flush` 覆盖项目设置。
+- 本机真实 Studio 02.07.01.62 复现并验证：整数 `filament_map:[2]` 会被判预设非法，`["2"]` 可正常导出；项目级 `Manual` 仍可能导出盘级 `Auto For Flush`，因此需要盘级同步。
+- v0.6.4 真实 Studio 端到端（只切片、不打印）：20mm 方块 + `nozzle_volume_type/default_nozzle_volume_type=["High Flow","Standard"]` + `filament_map=["2"]` + `Manual` → 831 s / 3.66 g；最终 3MF 审计 `ok=true`，项目级映射为 `["2"]`，盘级为 `filament_map_mode=Manual` / `filament_maps=2`。
+- 回归测试：**78 项通过**（新增 3 项 3MF 产物审计/盘级修补测试，并更新全部左右映射与字符串数组期望）。本次**没有调用真实起打**；仍需在云电脑更新后重切、preflight，再由用户确认是否真机复验。
+
+**v0.6.3 起打自动补 G-code 文件参数（修 `print_file` 的 `file=undefined`）**：
+
+- 现场复现：切片与 preflight 成功，但 `bambu_print(job_id, preview_id, ams_mapping, confirm=true)` 被引擎拒绝：`expected string, received undefined at file`。
+- 根因：`t_print` 只在“未传 `preview_id`、只传 `job_id`”时读取任务记录；显式传 `preview_id` 时没有把 job 的 `.gcode.3mf` 路径补进引擎参数。
+- `mcpserver.py`：新增 `_job_gcode_file()` 统一解析产物路径；`t_print` 只要收到 `job_id` 就校验任务已切片并 `setdefault("file", ...)`，无论 `preview_id` 是显式还是复用。`t_preflight` 也复用同一路径解析。
+- `workflow.py` / `SKILL.md`：后续步骤改为明确提示 `bambu_print(job_id=..., preview_id=..., confirm=true)`，避免只传 `preview_id`。
+- 回归测试：假引擎 `print_file` 现在强制要求 `file` 与 `preview_id`；覆盖显式 `preview_id + job_id` 和只传 `job_id` 两条路径，均断言 `.gcode.3mf` 路径正确。完整 **75 项通过**；真实云引擎起打仍需更新后实测。
+
+**v0.6.2 显式槽位材料不符自动换预设（修现场 `--ams-slot 254` 被拦）**：
+
+- 现场复现：默认 PLA + `--ams-slot 254` + 外挂大简 PETG HF，被 `material_mismatch` 直接拦截；原因是 auto_fix 只处理 `filament_missing` / `filament_id_mismatch`，漏了显式槽位材料不符。
+- `workflow.py`：auto_fix 纳入 `material_mismatch`，只按该指定槽位的实际材料/子类型/`filament_id` 选预设，保持 slot 254（或指定 AMS 槽位）不变，不改用其他槽位；`changes` 增加 `slot` / `trigger` 并写明原因。
+- `sync.py`：用户自建预设评分 +10 分优先。真实外挂若上报 `P050E559` 这类产品编号、而本机大简预设是 `GFDJ01`，无法精确对上时仍按材料/子类型选用户预设继续切，但给 `filament_id_unverified` 警告，不伪装成严格同型号。
+- 自动测试：**75 项通过**，新增显式外挂 254、显式 AMS 6、真实 `P050E559` 回退警告、`auto_fix=false` 仍拦截 4 项。现场命令原样重跑仍需在云电脑确认。
+
+**v0.6.1 用户预设 / 品牌名 / 外挂余量 / 喷嘴左右统一**：
+
+- 现场反馈：① 引擎状态与卡片左右喷嘴对不上；② 默认 PLA 碰上外挂 PETG 直接拦切片，不自动换 PETG 预设，要手动指定大简 PETG HF 才行——预设库只读了系统 BBL 目录，用户自建预设（大简）不在候选里，且 auto_fix 只处理 `filament_missing`；③ 外挂余量误报 0%——外挂不报余量（上报 0）被当 0%；④ 品牌只给 ID（`GFDJ01`）不写名字，255 查不到品牌也不说明。**注意：v0.6.1 当时对 physical id 左右的解释不完整，误把 id 0 当左；v0.6.4 已按 1=左、0=右修正。**
+- `presets.py`：`PresetLibrary(profiles_dir, user_dirs=…)` 索引用户目录、`origin()` 区分 system/user；新增 `find_user_preset_dirs()`（Linux/Flatpak/Windows/macOS 常见位置 + `studio.user_dir`）。
+- `sync.py`：`nozzle_units[].side_label` + `nozzle_summary()` + `correct_engine_nozzle_text()`；外挂 `remain ≤ 0` 当 `None`；`_brand_from_name` / `resolve_filament_brand` / `attach_brands`；`compare` 的 `filament_id_mismatch` 文案带品牌名，`filament_checks` 增加 `actual_brand*`；`find_preset_for_material` 允许用户预设名不带机型/喷嘴后缀（降权）。
+- `workflow.py`：同步后 `attach_brands`；auto_fix 同时处理 `filament_missing` 与 `filament_id_mismatch`（按槽位 `filament_id` 选同型号预设）；本机没有该型号预设时把 `filament_id_mismatch` 降级为 `filament_id_unverified` 警告。
+- `card.py` / `mcpserver.py` / `__main__.py` / `diagnose.py`：卡片 chip 与匹配表显示品牌（大简 PETG HF）与「品牌未识别：…」；喷嘴显示「左主 / 右辅」；`bambu_status` 增加 `nozzle_summary`、品牌字段并校正引擎 markdown 的喷嘴段（`bambu_engine_call(get_status)` 同样处理）；`bambu_list_presets` 增加 `user_presets`；doctor 增加 `user_presets` 项。
+- 本机实测：**71 项单测通过**（新增 9 项：用户预设索引/继承/列表、`find_user_preset_dirs`、外挂 remain=0、喷嘴 side_label 与引擎文本校正、品牌反查与 attach、默认 PLA→大简 PETG HF 自动切换、`filament_id_mismatch` 自动换 Generic PETG、无对应预设降级警告）。
+- 真实 Studio 02.07.01.62 + 假引擎端到端（外挂 254 = 大简 PETG HF，用户自建预设继承系统 Bambu PETG HF，`tray_info_idx=GFDJ01`，remain=0，温度 220–270；X2D 喷嘴 id0 HS01 / id1 HH01）：自动把 `Bambu PLA Basic @BBL X2D 0.4 nozzle` 换成 `大简 PETG HF @Bambu Lab X2D 0.4 nozzle`，真实切片 23 分 14 秒 / 3.6 g，`ams_mapping={"1":254}`，`status=ok`，无余量警告；本机真实用户目录也验证了 17 个自建预设能被列出（`[用户]` 标记）。**当时按 id 升序生成了 `["Standard","High Flow"]`，现在看这是左右反的；v0.6.4 已修正为按 physical id 重排，同一状态应生成 `["High Flow","Standard"]`（左高流量、右标准）。**
+- 未真机验证：真实打印机 `tray_info_idx` 是否就是 Studio 预设的 `filament_id`（如大简的 `GFDJ01`）；若不是则查不到品牌 → 走 `filament_id_unverified` 警告继续切。云电脑 Studio 用户目录若不在默认位置（AppImage/Flatpak 变体），需在 `studio.user_dir` 指定。
+
 **未在本机验证（需要你在云电脑上确认）**：
 
 - Linux 下 `xvfb-run` 套壳切片、AppImage / Flatpak 路径探测（代码路径已写，没机会在 Linux 实跑）。
@@ -302,8 +426,22 @@ bambu-muse serve                                          # 启动 MCP HTTP 服�
 | `bambu_status` 报"云引擎不可用" | 没装引擎或 `engine.dir` 不对：`bash scripts/install_engine.sh`，再 `bambu-muse doctor` |
 | 引擎报 403 / 验证失败 / 找不到 key | 见 §6.4：账号区域、Studio 版本、signing 限制；把引擎原文报错留存 |
 | 切片报 `Filaments are not compatible with the plate type` | 耗材与热床板类型不兼容（默认冷板切 PETG/ABS 等）。在 `config.json` 的 `printers.<key>.plate_type` 填你实际用的板（`Textured PEI Plate` / `High Temp Plate` / `Cool Plate SuperTack`）或 `overrides` 传 `curr_bed_type` |
+| 卡片预览图显示「软件渲染预览」 | 正常兜底：Linux 无头 Studio 没写 `plate_N.png` 时本工具自己渲染；能看外形，但不是切片器盘面截图。若连兜底都失败才出现「没有取到预览图」 |
 | 卡片/警告里出现「未能同步打印机状态」 | 打印机离线、引擎没装，或 `get_status` 没取到状态——切片本身已完成，起打前自己核对 AMS。修法看 `bambu_doctor` 的 engine 项与 `report.sync.reason` |
-| 切片被拒：`打印机同步核对未通过` | 请求的耗材（如 PLA）在 AMS 上找不到，且无法自动改（AMS 装了多种材料或没有匹配预设）。按提示换 `filaments`、用 `ams_slot/ams_mapping` 指定槽位，或先去 AMS 装好耗材 |
+| 切片被拒：`打印机同步核对未通过` | 逐条看 `mismatches`：`filament_missing`（打印机上找不到对应材料）、`filament_id_mismatch`（预设型号与槽位设置不一致）、`nozzle_flow_mismatch`（双喷嘴流量类型与打印机实际不一致）、`extruder_mismatch`（耗材接的喷嘴与 `filament_map` 分配不一致）。按提示换 `filaments` 预设、用 `ams_slot/ams_mapping` 指定槽位（外挂 254/255），或开 `auto_fix` 让工具自动对齐喷嘴/挤出机；确实要跳过核对得用户同意后传 `sync=false` |
+| 打印机暂停报 `05FE_803C`（左/右喷嘴设置与切片文件不一致） | 升级 v0.6.4 并**重新切片**，不要复用 0.6.3 及以前切好的旧 3MF。保持 `auto_fix=true`，核对 `bambu_status.nozzle_units` 的 `physical_id`（X2D/H2D：1=左、0=右）与 `side_label`，`changes` 里应有 `nozzle_align`，`report.nozzle_audit.ok=true`。耗材在右外挂（255）时 `filament_map` 应为 `["2"]`；若审计失败，工具会直接拦下该切片文件，不要强行起打 |
+| `bambu_print` 报 `expected string, received undefined at file` | v0.6.2 及以前显式传 `preview_id` 时漏传 G-code 路径。升级 v0.6.3，并改成 `bambu_print(job_id=..., preview_id=..., ams_mapping=..., confirm=true)`；`job_id` 会自动提供 `.gcode.3mf`，不要只传 `preview_id` |
+| `bambu_print` 报 `preview_id` 找不到/过期/无效 | `preview_id` 只在常驻引擎进程内有效（服务/引擎重启或已经用过一次就失效）。立刻重新 `bambu_preflight_print(job_id=...)` 拿新的，再紧接着 `bambu_print(job_id=..., preview_id=..., confirm=true)`（或直接 `bambu_print(job_id=..., confirm=true)` 复用上次 preflight），中间不要重启服务 |
+| 温度范围和打印机上设的不一样 | v0.5.1 起温度不再参与核对、也不拦切片：打印机“编辑耗材”里的 220–270℃ 与预设的 230–270℃ 不一致不影响切；卡片/同步结果里仍能看到两边数值，只是不再比对了 |
+| 切片被拒：`预设型号与打印机槽位设置不一致`（`filament_id_mismatch`） | 槽位上报的 `tray_info_idx`（如 `GFG99`=Generic PETG）与预设的 `filament_id`（如 `GFG02`=Bambu PETG HF）不同。换用同型号的预设，或在打印机上把槽位耗材改成与预设一致的品牌型号（外挂料盘要在屏幕/Handy 里手动编辑并选对型号） |
+| `bambu_list_presets` 看不到自建耗材预设 / 读不到云端所有预设 | v0.6.1 起会扫描 Studio 用户目录；先看 `bambu-muse doctor` 的 `user_presets` 项是否列出目录、`bambu_list_presets` 的 `user_presets` 是否有你的预设。没有的话确认目录（Linux `~/.config/BambuStudio/user/<uid>/filament`，Flatpak 在 `~/.var/app/com.bambulab.BambuStudio/config/BambuStudio/user/<uid>/filament`），或在 config.json 的 `studio.user_dir` 填那个含 `filament/` 的目录后重启服务 |
+| 卡片/报告只写型号 ID（如 `GFDJ01`）不写品牌名；255 查不到品牌也不说明 | v0.6.1 起按 `filament_id` 反查本机预设显示品牌名（`brand`，如“大简”）；查不到时 `brand_note` 与卡片「品牌未识别：…」会写明原因（本机没有该 ID 的预设，第三方/自定义耗材） |
+| 外挂料盘余量显示 0% 并告警 | v0.6.1 起外挂（254/255）`remain ≤ 0` 一律当未知（`null`），不再告警；AMS 的 0% 仍当空料提醒 |
+| `bambu_status` 的左右喷嘴和卡片/引擎状态对不上 | 以 `nozzle_units[].side_label` / `nozzle_summary` 为准。X2D/H2D 的 MQTT physical id 是 1=左、0=右，Studio 数组是 index 0=左、1=右；v0.6.4 会先重排再生成切片配置。`physical_id` / `raw_id` 可用于对照原始状态，不要直接把 id 升序当左右 |
+| 默认 PLA 碰上外挂 PETG 直接拦切片，不会自动换 PETG 预设 | v0.6.2 起 auto_fix 也处理显式槽位 `material_mismatch`：保持 `--ams-slot 254` 不变，按该槽实际材料/子类型/ID 换预设；用户自建预设优先。ID 无法严格对应（如真实 `P050E559` vs 预设 `GFDJ01`）时继续切片但给 `filament_id_unverified` 警告；只有 `auto_fix=false` 或修不了时才拦 |
+| 自建预设没被自动选中 | 确认预设名后缀是 `@Bambu Lab <机型>` 或 `@BBL <机型>`（如 `@Bambu Lab X2D 0.4 nozzle`），云电脑的 Studio 用户预设目录里有它；自动换预设优先按材料/子类型和 `filament_id` 挑（不再看温度）。要指定就用 `filaments` 显式传预设名（输入里有温度关键字也不会触发拦截） |
+| 外挂料盘没出现在同步结果里 | 先在拓竹屏幕（或 Handy）里给外挂料盘设好材料——外挂是手动编辑的，不会像 AMS 一样读 RFID；设好后 `bambu_status` 的 `spools.external` 里应出现 `slot 254/255`。若打印机只在 `vt_tray` 上报而解析不到，把 `bambu_status` 原文发回来对字段；`external_spool=off` 只是不参与自动匹配，不是故障 |
+| preflight 报外挂料盘"没有装料"但屏幕上有 | 云引擎 preflight 只读 `vir_slot`（X/H/P2 系列）；A1/P1 等只在 `vt_tray` 上报外挂的机型会被它误判。先用 AMS 槽位，或 `bambu_engine_call` 调引擎原生命令；起打前以 `bambu_status` 的 `spools.external` 为准 |
 | Wiki 参考为空 / doctor 的 wiki 是 `[WARN]` | 云电脑访问不了 wiki.bambulab.com：只影响卡片里的资料，不影响切片与起打；可设 `wiki.enabled=false` 关掉自动查询，或检查出网/代理 |
 | Muse 连不上 8787 | 安全组/防火墙是否放行；服务是否在跑（`systemctl --user status bambu-muse` 或 `curl /healthz`）；令牌是否带对 |
 | 起打后 `print_outcome=unknown` | 先 `bambu_status` 看打印机是否已在打，别重复发送 |

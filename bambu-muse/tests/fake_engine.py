@@ -26,10 +26,26 @@ def send(obj):
 TOOLS = [
     {"name": "get_status", "description": "Fake status", "inputSchema": {"type": "object", "properties": {"printer": {"type": "string"}}}},
     {"name": "preflight_print", "description": "Fake preflight", "inputSchema": {"type": "object", "properties": {"file": {"type": "string"}}}},
-    {"name": "print_file", "description": "Fake print", "inputSchema": {"type": "object", "properties": {"preview_id": {"type": "string"}}}},
+    {"name": "print_file", "description": "Fake print", "inputSchema": {"type": "object", "properties": {"preview_id": {"type": "string"}, "file": {"type": "string"}}, "required": ["file", "preview_id"]}},
     {"name": "pause_print", "description": "Fake pause", "inputSchema": {"type": "object"}},
     {"name": "camera_snapshot", "description": "Fake camera", "inputSchema": {"type": "object"}},
 ]
+
+PREVIEWS = {}
+_SEQ = [0]
+
+
+def _status():
+    path = os.environ.get("FAKE_ENGINE_STATUS_FILE")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except OSError:
+            pass
+    raw = os.environ.get("FAKE_ENGINE_STATUS_JSON")
+    return json.loads(raw) if raw else DEFAULT_STATUS
+
 
 for line in sys.stdin:
     line = line.strip()
@@ -50,20 +66,41 @@ for line in sys.stdin:
         args = msg["params"].get("arguments") or {}
         if name == "get_status":
             if args.get("format") == "json":
-                raw = os.environ.get("FAKE_ENGINE_STATUS_JSON")
-                status = json.loads(raw) if raw else DEFAULT_STATUS
+                status = _status()
                 res = {"content": [{"type": "text", "text": json.dumps(status, ensure_ascii=False)}],
-                       "structuredContent": {"state": status.get("gcode_state", "UNKNOWN"), "echo": args}}
+                       "structuredContent": {"state": status.get("gcode_state", "UNKNOWN"), "echo": args,
+                                             "pid": os.getpid()}}
             else:
                 res = {"content": [{"type": "text", "text": json.dumps({"printer": args.get("printer"), "state": "IDLE", "progress": 0})}],
-                       "structuredContent": {"state": "IDLE", "echo": args}}
+                       "structuredContent": {"state": "IDLE", "echo": args, "pid": os.getpid()}}
+        elif name == "preflight_print":
+            _SEQ[0] += 1
+            pv = f"pv-{os.getpid()}-{_SEQ[0]}"
+            PREVIEWS[pv] = {"args": args, "pid": os.getpid()}
+            res = {"content": [{"type": "text", "text": json.dumps(
+                       {"ok": True, "preview_id": pv, "pid": os.getpid()}, ensure_ascii=False)}],
+                   "structuredContent": {"preview_id": pv, "pid": os.getpid(), "echo": args}}
         elif name == "print_file":
-            res = {"content": [{"type": "text", "text": "print submitted"}],
-                   "structuredContent": {"print_outcome": "started", "echo": args}}
+            pv = str(args.get("preview_id") or "")
+            if not isinstance(args.get("file"), str) or not args["file"]:
+                res = {"isError": True, "content": [{"type": "text", "text":
+                           "Invalid arguments for tool print_file: expected string, received undefined at file"}],
+                       "structuredContent": {"error": "missing_file"}}
+            elif pv not in PREVIEWS:
+                res = {"isError": True, "content": [{"type": "text", "text":
+                           f"preview_id not found or expired: {pv!r} (engine pid {os.getpid()}); "
+                           f"preflight_print and print_file must run in the same engine process"}],
+                       "structuredContent": {"error": "preview_not_found", "preview_id": pv, "pid": os.getpid()}}
+            else:
+                PREVIEWS.pop(pv, None)   # 一次性
+                res = {"content": [{"type": "text", "text": "print submitted"}],
+                       "structuredContent": {"print_outcome": "started", "echo": args, "pid": os.getpid()}}
         elif name == "camera_snapshot":
-            res = {"content": [{"type": "text", "text": "snapshot"}, {"type": "image", "data": "AAAA", "mimeType": "image/jpeg"}]}
+            res = {"content": [{"type": "text", "text": "snapshot"}, {"type": "image", "data": "AAAA", "mimeType": "image/jpeg"}],
+                   "structuredContent": {"pid": os.getpid()}}
         else:
-            res = {"content": [{"type": "text", "text": f"{name} called with {json.dumps(args)}"}]}
+            res = {"content": [{"type": "text", "text": f"{name} called with {json.dumps(args)}"}],
+                   "structuredContent": {"pid": os.getpid()}}
         send({"jsonrpc": "2.0", "id": rid, "result": res})
     elif method == "ping":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})

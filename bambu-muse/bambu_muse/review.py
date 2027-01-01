@@ -264,7 +264,8 @@ def inspect(job: dict, job_dir: str | Path, *, machine_cfg: dict | None = None,
                     warnings.append(_finding(
                         "overhang_no_support", "检测到悬垂面但没开支撑",
                         f"模型朝下悬垂面（>45°）约 {oh['area_mm2']:g} mm²，当前工艺 enable_support=0（未开支撑），"
-                        f"悬空处可能塌陷/拉丝。需要支撑时请在 overrides 里加 {{\"enable_support\": true}} 重切。"))
+                        f"悬空处可能塌陷/拉丝。需要支撑时请在 overrides 里加 {{\"enable_support\": true}} 重切；"
+                        f"若模型本身是免支撑/桥接设计（如 Benchy 测试船），可忽略此提示。"))
                     check("overhang", "悬垂面", False, f"约 {oh['area_mm2']:g} mm² 悬垂，未开支撑")
             else:
                 check("overhang", "悬垂面", True, f"朝下悬垂面约 {oh['area_mm2']:g} mm²，无需提示")

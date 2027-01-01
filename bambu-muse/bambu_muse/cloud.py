@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from pathlib import Path
 
 from . import config as _config
@@ -60,11 +61,56 @@ def engine_status(cfg: dict) -> dict:
     return info
 
 
+# 常驻下游引擎进程：preflight_print 返回的 preview_id 只存在于那个引擎进程的内存里，
+# 如果每次调用都新起一个进程，bambu_preflight_print 之后单独的 bambu_print 就会丢 preview_id
+# （引擎会报找不到 preview_id / 必须同一进程连着做）。所以这里复用同一个 stdio 会话。
+_SESSION_LOCK = threading.RLock()
+_SESSION: StdioMcpTool | None = None
+_SESSION_KEY: tuple | None = None
+
+
+def close_engine() -> None:
+    """关闭常驻引擎会话（服务退出 / 测试清理用）。"""
+    global _SESSION, _SESSION_KEY
+    with _SESSION_LOCK:
+        if _SESSION is not None:
+            try:
+                _SESSION.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+        _SESSION = None
+        _SESSION_KEY = None
+
+
 class Engine:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.ecfg = cfg.get("engine") or {}
         self.timeout = float(self.ecfg.get("timeout_s") or 240)
+
+    def _session_key(self, cmd: list[str], edir: Path, env: dict) -> tuple:
+        return (tuple(cmd), str(edir),
+                str(env.get("BAMBU_STUDIO_BIN") or ""), str(env.get("BAMBU_STUDIO_RESOURCES") or ""),
+                tuple(sorted((str(k), str(v)) for k, v in ((self.ecfg.get("env") or {})).items())))
+
+    def _get_session(self, timeout: float | None = None) -> StdioMcpTool:
+        """取常驻引擎会话（没有/已退出/配置变了就重新拉起）。调用方须持有 _SESSION_LOCK。"""
+        global _SESSION, _SESSION_KEY
+        cmd, edir, env = self._require()
+        key = self._session_key(cmd, edir, env)
+        if _SESSION is not None and _SESSION_KEY == key and _SESSION.alive:
+            return _SESSION
+        if _SESSION is not None:
+            try:
+                _SESSION.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+        tool = StdioMcpTool(cmd, cwd=str(edir), env=env,
+                            stderr_log=_config.log_dir() / "engine-stderr.log",
+                            connect_timeout=min(60.0, timeout or 60.0))
+        tool.__enter__()
+        _SESSION, _SESSION_KEY = tool, key
+        return tool
 
     def _require(self) -> tuple[list[str], Path, dict]:
         st = engine_status(self.cfg)
@@ -74,29 +120,25 @@ class Engine:
         cmd = [st["node"], st["entry"]]
         return cmd, edir, _engine_env(self.cfg)
 
-    def _open(self, timeout: float | None = None) -> StdioMcpTool:
-        cmd, edir, env = self._require()
-        tool = StdioMcpTool(cmd, cwd=str(edir), env=env,
-                            stderr_log=_config.log_dir() / "engine-stderr.log",
-                            connect_timeout=min(60.0, timeout or 60.0))
-        return tool
-
     def list_tools(self) -> list[dict]:
-        try:
-            with self._open(60) as t:
-                return t.list_tools(timeout=60)
-        except (EngineUnavailable, EngineTimeout) as exc:
-            raise EngineError(f"引擎调用失败：{exc}") from exc
+        with _SESSION_LOCK:
+            try:
+                return self._get_session(60).list_tools(timeout=60)
+            except (EngineUnavailable, EngineTimeout) as exc:
+                close_engine()
+                raise EngineError(f"引擎调用失败：{exc}") from exc
 
     def call(self, name: str, arguments: dict | None = None, timeout: float | None = None) -> dict:
+        """调用引擎工具。复用同一个常驻引擎进程，让 preflight→print 的 preview_id 留在同一进程里。"""
         to = float(timeout or self.timeout)
-        try:
-            with self._open(to) as t:
-                return t.call_tool(name, arguments or {}, timeout=to)
-        except (EngineUnavailable, EngineTimeout) as exc:
-            raise EngineError(f"引擎调用 {name} 失败：{exc}") from exc
-        except RuntimeError as exc:
-            raise EngineError(str(exc)) from exc
+        with _SESSION_LOCK:
+            try:
+                return self._get_session(to).call_tool(name, arguments or {}, timeout=to)
+            except (EngineUnavailable, EngineTimeout) as exc:
+                close_engine()
+                raise EngineError(f"引擎调用 {name} 失败：{exc}") from exc
+            except RuntimeError as exc:
+                raise EngineError(str(exc)) from exc
 
 
 def normalize_call(raw: dict) -> dict:

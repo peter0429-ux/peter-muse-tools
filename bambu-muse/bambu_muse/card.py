@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .slicer import format_duration
+from .sync import flow_label
 
 STATUS_META = {
     "ok": ("检查通过", "ok"),
@@ -61,20 +62,50 @@ def _status_mark(ok: bool | None, skipped: bool = False) -> str:
     return '<span class="mk yes" title="通过">✓</span>' if ok else '<span class="mk no" title="未通过">✕</span>'
 
 
+def _mat_label(material, subtype) -> str:
+    """PETG + "PETG HF" → "PETG HF"，避免材料名和子类型重复。"""
+    m = str(material or "").strip()
+    sub = str(subtype or "").strip()
+    if not sub:
+        return m or "?"
+    if m and sub.lower().startswith(m.lower()):
+        return sub
+    return f"{m} {sub}".strip()
+
+
+def _temp_label(t: dict) -> str:
+    """打印机上该槽位设置的喷嘴温度范围 → "220–270℃"；没有则空串。"""
+    lo, hi = (t or {}).get("temp_min"), (t or {}).get("temp_max")
+    if isinstance(lo, int) and isinstance(hi, int):
+        return f"{lo}–{hi}℃"
+    return ""
+
+
+def _with_brand(material, subtype, brand) -> str:
+    """材料/子类型标签前加品牌名：("PETG", "PETG HF", "大简") → "大简 PETG HF"。"""
+    mat = _mat_label(material, subtype)
+    b = str(brand or "").strip()
+    if b and b.lower() not in mat.lower():
+        return f"{b} {mat}".strip()
+    return mat
+
+
 def _chips(trays: list[dict]) -> str:
-    loaded = [t for t in trays if t.get("loaded")]
+    loaded = sorted([t for t in trays if t.get("loaded")], key=lambda t: int(t.get("slot") or 0))
     if not loaded:
-        return '<span class="muted">AMS 槽位都是空的</span>'
+        return '<span class="muted">AMS 槽位和外挂料盘都没有装料</span>'
     out = []
     for t in loaded:
         remain = t.get("remain")
         rem = f"{remain}%" if isinstance(remain, int) and remain >= 0 else "余量未知"
         color = _safe_color(t.get("color"))
-        label = f"{t.get('label', '?')} · {t.get('material', '?')}"
-        if t.get("subtype"):
-            label += f" {t['subtype']}"
+        label = f"{t.get('label', '?')} · {_with_brand(t.get('material'), t.get('subtype'), t.get('brand'))}"
+        tt = _temp_label(t)
+        if tt:
+            label += f" · {tt}"
+        cls = "chip ext" if t.get("external") else "chip"
         out.append(
-            f'<span class="chip"><i class="dot" style="background:{color}"></i>'
+            f'<span class="{cls}"><i class="dot" style="background:{color}"></i>'
             f'<b>{esc(label)}</b><em>{esc(rem)}</em></span>')
     return "".join(out)
 
@@ -95,14 +126,24 @@ def _filament_rows(job: dict, sync: dict) -> str:
         used = st.get("used_g")
         used_s = f"{_fmt_g(used)} g" if used is not None else "—"
         if ck and ck.get("slot_label"):
-            ams = f"<b>{esc(ck['slot_label'])}</b> · {esc(ck.get('actual_material') or '')}"
+            ams = (f"<b>{esc(ck['slot_label'])}</b> · "
+                   f"{esc(_with_brand(ck.get('actual_material'), ck.get('actual_subtype'), ck.get('actual_brand')))}")
+            if ck.get("slot") is not None and int(ck["slot"]) >= 254:
+                ams += ' <span class="tag ext-tag">外挂</span>'
             if ck.get("actual_color"):
                 ams += f' <i class="dot" style="background:{_safe_color(ck["actual_color"])}"></i>'
             remain = ck.get("remain")
             ams += f' <span class="muted">（余量 {remain}%）</span>' if isinstance(remain, int) and remain >= 0 else ""
+            ptemp = ck.get("printer_temp")
+            if isinstance(ptemp, list) and len(ptemp) == 2:
+                ams += f'<div class="sub2">打印机参数：{ptemp[0]}–{ptemp[1]}℃</div>'
+            if ck.get("actual_brand_note"):
+                ams += f'<div class="sub2">品牌未识别：{esc(ck["actual_brand_note"])}</div>'
             mark = _status_mark(bool(ck.get("material_match")))
             if ck.get("color_match") is False:
                 mark += ' <span class="tag warn-tag">颜色不同</span>'
+            if ck.get("filament_id_match") is False:
+                mark += ' <span class="tag warn-tag">型号不同</span>'
         elif sync and not sync.get("skipped") and sync.get("trays") is not None:
             ams = '<span class="muted">未匹配</span>'
             mark = _status_mark(False)
@@ -112,7 +153,7 @@ def _filament_rows(job: dict, sync: dict) -> str:
         rows.append(
             "<tr>"
             f'<td class="num">{i}</td>'
-            f'<td><i class="dot" style="background:{_safe_color(exp_color)}"></i>{esc(preset)}</td>'
+            f'<td class="pname"><i class="dot" style="background:{_safe_color(exp_color)}"></i>{esc(preset)}</td>'
             f"<td>{esc(material)}</td>"
             f'<td class="num">{esc(used_s)}</td>'
             f"<td>{ams}</td>"
@@ -153,27 +194,83 @@ def _findings_html(review: dict) -> str:
     return "".join(out)
 
 
-def _checks_html(review: dict) -> str:
+def _checks_body(review: dict) -> str:
     checks = review.get("checks") or []
     if not checks:
-        return ""
+        return '<p class="muted">没有检查明细</p>'
     items = []
     for c in checks:
         items.append(
             f'<li>{_status_mark(c.get("ok"), bool(c.get("skipped")))}'
             f'<span class="cl">{esc(c.get("label"))}</span>'
             f'<span class="cd">{esc(c.get("detail"))}</span></li>')
-    return ('<details class="checks"><summary>检查明细（' + str(len(checks)) + ' 项）</summary>'
-            '<ul>' + "".join(items) + "</ul></details>")
+    return '<ul class="checklist">' + "".join(items) + "</ul>"
+
+
+def _fold(title: str, meta: str, body: str) -> str:
+    """默认折叠的明细块（原生 <details>，无需 JS）。"""
+    meta_html = f'<span class="ft-meta">{esc(meta)}</span>' if meta else '<span class="ft-meta"></span>'
+    return (f'<details class="fold"><summary><span class="ft-title">{esc(title)}</span>{meta_html}'
+            f'<i class="chev"></i></summary><div class="fbody">{body}</div></details>')
+
+
+def _nozzle_summary(sync: dict) -> str:
+    """喷嘴速览：有每喷嘴单位时带左右与流量类型，例如「左 0.4mm 高流量 · 右 0.4mm 标准」。"""
+    units = (sync or {}).get("nozzle_units") or []
+    parts = []
+    for u in units:
+        if not isinstance(u, dict):
+            continue
+        d = u.get("diameter")
+        dtxt = f"{float(d):g}mm" if isinstance(d, (int, float)) and d else "?"
+        side = u.get("side")
+        side_txt = {"left": "左主 ", "right": "右辅 ", "main": ""}.get(side, "")
+        flow = u.get("flow")
+        ftxt = f" {flow_label(flow)}" if flow else ""
+        parts.append(f"{side_txt}{dtxt}{ftxt}")
+    if parts:
+        return " · ".join(parts)
+    nozzles = (sync or {}).get("nozzles") or []
+    return " + ".join(f"{n:g}" for n in nozzles) + " mm" if nozzles else ""
+
+
+def _quick_html(sync: dict) -> str:
+    """卡片首屏的同步速览：只放这次真正用到的槽位，其余细节折叠。"""
+    if not sync or sync.get("skipped") or not sync.get("checked_at"):
+        return ('<div class="quick bad"><div class="qrow"><span class="qdot"></span><b>打印机同步</b>'
+                '<span class="qm">未同步到打印机状态（切片仍有效，起打前请自行确认）</span></div></div>')
+    nozzle_txt = _nozzle_summary(sync) or "喷嘴未报告"
+    state = sync.get("state_text") or sync.get("state") or "未知"
+    chips = []
+    for ck in sync.get("filament_checks") or []:
+        if not ck.get("slot_label"):
+            continue
+        ext = ck.get("slot") is not None and int(ck["slot"]) >= 254
+        cls = "chip ext" if ext else "chip"
+        label = (f"耗材 {ck.get('filament')} → {ck.get('slot_label')} · "
+                 f"{_with_brand(ck.get('actual_material'), ck.get('actual_subtype'), ck.get('actual_brand'))}")
+        ptemp = ck.get("printer_temp")
+        if isinstance(ptemp, list) and len(ptemp) == 2:
+            label += f" · {ptemp[0]}–{ptemp[1]}℃"
+        if ext:
+            label += " · 外挂"
+        color = _safe_color(ck.get("actual_color"))
+        remain = ck.get("remain")
+        rem = f"{remain}%" if isinstance(remain, int) and remain >= 0 else "余量未知"
+        chips.append(f'<span class="{cls}"><i class="dot" style="background:{color}"></i>'
+                     f'<b>{esc(label)}</b><em>{esc(rem)}</em></span>')
+    chips_html = "".join(chips) if chips else '<span class="muted">没有匹配到耗材槽位</span>'
+    return ('<div class="quick"><div class="qrow"><span class="qdot"></span><b>打印机同步</b>'
+            f'<span class="qm">{esc(state)} · {esc(nozzle_txt)}</span></div>'
+            f'<div class="chips">{chips_html}</div></div>')
 
 
 def _sync_html(sync: dict) -> str:
     if not sync or sync.get("skipped") or not sync.get("checked_at"):
         reason = (sync or {}).get("reason") or "未启用或没有取到打印机状态"
         return (f'<div class="note warn-note"><b>未同步打印机状态</b>'
-                f'<span>{esc(reason)}。本次切片没有和打印机上的 AMS / 喷嘴核对，起打前请自行确认。</span></div>')
-    nozzles = sync.get("nozzles") or []
-    nozzle_txt = " + ".join(f"{n:g}" for n in nozzles) + " mm" if nozzles else "未报告"
+                f'<span>{esc(reason)}。本次切片没有和打印机上的 AMS / 外挂料盘 / 喷嘴核对，起打前请自行确认。</span></div>')
+    nozzle_txt = _nozzle_summary(sync) or "未报告"
     state = sync.get("state_text") or sync.get("state") or "未知"
     mism = sync.get("mismatches") or []
     nozzle_info = sync.get("nozzle") or {}
@@ -183,9 +280,9 @@ def _sync_html(sync: dict) -> str:
         f'<span><em>状态</em>{esc(state)}</span>'
         f'<span><em>喷嘴</em>{esc(nozzle_txt)}</span>'
         f'<span><em>核对时间</em>{esc(sync.get("fetched_at") or sync.get("checked_at") or "—")}</span>'
-        f'<span><em>AMS 槽位</em></span>'
+        f'<span><em>AMS / 外挂料盘</em></span>'
         "</div>"
-        f'<div class="chips">{_chips(sync.get("trays") or [])}</div>'
+        f'<div class="chips">{_chips((sync.get("trays") or []) + (sync.get("external") or []))}</div>'
     )
     if mism or nozzle_bad:
         rows = "".join(f'<li><b>{esc(m.get("title"))}</b>：{esc(m.get("detail"))}</li>' for m in mism)
@@ -256,13 +353,14 @@ th:last-child,td:last-child{padding-right:2px}
 .mk{display:inline-block;width:20px;height:20px;line-height:20px;border-radius:50%;font-size:12px;font-weight:700;text-align:center}
 .mk.yes{background:#E4F7F5;color:#0E857D}.mk.no{background:#FCE6E6;color:#B43A3A}.mk.skip{background:#EEF2F4;color:#7A8C99}
 .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:6px;font-weight:700;margin-left:5px;vertical-align:1px}
-.warn-tag{background:#FDF3DC;color:#96660A}.auto-tag{background:#E4F7F5;color:#0E857D}
+.warn-tag{background:#FDF3DC;color:#96660A}.auto-tag{background:#E4F7F5;color:#0E857D}.ext-tag{background:#FCE9F2;color:#B0467C}
 .sync-line{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:13.5px;margin-bottom:9px}
 .sync-line em{font-style:normal;color:#6A7C88;font-size:12px;margin-right:6px}
-.chips{display:flex;flex-wrap:wrap;gap:7px}
-.chip{display:inline-flex;align-items:center;gap:2px;border:1px solid #E3EAEE;border-radius:9px;padding:4px 9px;font-size:12.5px;background:#FAFCFC}
-.chip b{font-weight:600;margin-left:4px}
+.chips{display:flex;flex-wrap:wrap;gap:7px;min-width:0;max-width:100%}
+.chip{display:inline-flex;align-items:center;flex-wrap:wrap;row-gap:2px;gap:2px;border:1px solid #E3EAEE;border-radius:9px;padding:4px 9px;font-size:12.5px;background:#FAFCFC;max-width:100%;min-width:0}
+.chip b{font-weight:600;margin-left:4px;overflow-wrap:anywhere}
 .chip em{font-style:normal;color:#6A7C88;margin-left:6px;font-size:11.5px}
+.chip.ext{border-color:#F3C6DB;background:#FFF8FB}
 .note{border:1px dashed #D8E2E7;border-radius:12px;padding:11px 13px;font-size:13px;background:#FAFCFC}
 .note b{display:block;margin-bottom:2px}
 .note span{color:#5B6E7B}
@@ -273,7 +371,7 @@ ul.findings li.f,ul.changes li{border-radius:12px;padding:11px 13px;margin-botto
 li.f.error{background:#FDF1F1;border-left:4px solid #E05252}
 li.f.warning{background:#FFF8E8;border-left:4px solid #E8A317}
 .ft{font-weight:650;margin-bottom:3px}
-.fd,.why,.ws{color:#435866;font-size:13px;word-break:break-word}
+.fd,.why,.ws{color:#435866;font-size:13px;word-break:break-word;overflow-wrap:anywhere}
 .badge{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:6px;margin-right:7px;vertical-align:1px}
 .badge.error{background:#F7C9C9;color:#8F2626}.badge.warning{background:#F6DFA6;color:#7A5207}
 .badge.auto{background:#CFEFEC;color:#0B6E67}
@@ -295,12 +393,38 @@ li.f.warning{background:#FFF8E8;border-left:4px solid #E8A317}
 .tips ul{margin:0;padding-left:18px}
 .tips li{margin:2px 0}
 .wiki-foot{font-size:11.5px;color:#7A8C99;margin-top:8px}
-details.checks{margin-top:4px}
-details.checks summary{cursor:pointer;font-size:12.5px;color:#5B6E7B;outline:none;padding:4px 0}
-details.checks ul{list-style:none;margin:6px 0 0;padding:0}
-details.checks li{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;padding:4px 0;border-bottom:1px dashed #EEF2F4}
-details.checks .cl{font-weight:600;min-width:96px;color:#3C5160}
-details.checks .cd{color:#5B6E7B;word-break:break-word}
+.quick{margin-top:14px;border:1px solid #E3EAEE;border-radius:12px;padding:10px 13px;background:#FAFCFC}
+.quick.bad{border-color:#F0D9A6;background:#FFFAEE}
+.qrow{display:flex;align-items:center;gap:8px;font-size:13px;flex-wrap:wrap}
+.qrow b{font-weight:650}
+.qdot{width:8px;height:8px;border-radius:50%;background:#39C5BB;display:inline-block;flex:none}
+.quick.bad .qdot{background:#E8A317}
+.qm{color:#5B6E7B}
+.quick .chips{margin-top:7px}
+.sec.folds{padding-top:20px;padding-bottom:10px}
+.fold{border:1px solid #E3EAEE;border-radius:12px;background:#FAFCFC;padding:0 14px;margin-bottom:8px;max-width:100%;overflow:hidden}
+.fold:last-child{margin-bottom:0}
+.fold summary{list-style:none;display:flex;align-items:center;gap:8px;cursor:pointer;padding:12px 0;font-size:13px;color:#3C5160;font-weight:650;user-select:none}
+.fold summary::-webkit-details-marker{display:none}
+.fold summary::marker{content:""}
+.ft-title{display:inline-flex;align-items:center;flex:none}
+.ft-title:before{content:"";display:inline-block;width:7px;height:7px;border-radius:2px;background:#39C5BB;margin-right:8px}
+.ft-meta{font-weight:500;color:#7A8C99;font-size:12px;margin-left:auto;padding-right:4px;text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chev{width:8px;height:8px;border-right:1.8px solid #7A8C99;border-bottom:1.8px solid #7A8C99;transform:rotate(45deg);transition:transform .18s;margin:0 2px 3px 4px;flex:none}
+.fold[open] .chev{transform:rotate(-135deg);margin-bottom:-2px}
+.fold[open] summary{padding-bottom:10px}
+.fbody{border-top:1px solid #E9EFF2;padding:12px 0 14px;min-width:0}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+.table-wrap table{min-width:620px}
+td.pname{min-width:168px;word-break:break-word}
+.sub2{color:#7A8C99;font-size:11.5px;margin-top:2px}
+.pv{position:relative}
+.pv-tag{position:absolute;left:10px;bottom:9px;background:rgba(9,16,21,.72);color:#B9C8D2;font-size:10.5px;line-height:1.4;padding:2px 8px;border-radius:999px}
+ul.checklist{list-style:none;margin:0;padding:0}
+ul.checklist li{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;padding:5px 0;border-bottom:1px dashed #E4EBEF}
+ul.checklist li:last-child{border-bottom:none}
+ul.checklist .cl{font-weight:600;min-width:92px;color:#3C5160;flex:none}
+ul.checklist .cd{color:#5B6E7B;word-break:break-word}
 .muted{color:#7A8C99}
 .foot{margin-top:20px;padding:14px 28px 22px;border-top:1px solid #EEF2F4;color:#7A8C99;font-size:11.5px;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .foot b{color:#5B6E7B;font-weight:600}
@@ -312,6 +436,9 @@ details.checks .cd{color:#5B6E7B;word-break:break-word}
   .pv{min-height:200px}
   .pv img{max-height:260px;width:auto;margin:0 auto}
   .m b{font-size:19px}
+  .ft-meta{max-width:46%}
+  .fold{padding:0 12px}
+  ul.checklist .cl{min-width:76px}
 }
 """
 
@@ -349,9 +476,15 @@ def build_card(cfg: dict, job: dict, job_dir: str | Path | None = None, *,
         nozzle = " + ".join(f"{float(x):g}" for x in (nd if isinstance(nd, list) else [nd]) if str(x).replace(".", "", 1).isdigit()) or None
 
     preview_path = jdir / "preview.png"
+    preview_source = (report.get("preview") or {}).get("source") or ""
     data_uri = _img_data_uri(preview_path)
     if data_uri:
-        preview_html = f'<img src="{data_uri}" alt="切片预览图">'
+        tag = ""
+        if preview_source == "render":
+            tag = '<span class="pv-tag">软件渲染预览</span>'
+        elif preview_source == "model_3mf":
+            tag = '<span class="pv-tag">来自 3MF 缩略图</span>'
+        preview_html = f'<img src="{data_uri}" alt="切片预览图">{tag}'
     else:
         preview_html = '<div class="none">这次切片没有取到预览图</div>'
 
@@ -377,6 +510,38 @@ def build_card(cfg: dict, job: dict, job_dir: str | Path | None = None, *,
         '<p class="empty ok-empty">没有发现错误或警告。</p>')
 
     gen = report.get("generated_at") or time.strftime("%Y-%m-%d %H:%M:%S")
+
+    changes_section = ""
+    if changes:
+        changes_section = ('<section class="sec"><h2>自动修正 <span class="cnt">（' + str(len(changes)) +
+                           ' 项）</span></h2>' + _changes_html(changes) + '</section>')
+    errs = review.get("errors") or []
+    warns = review.get("warnings") or []
+    findings_section = ""
+    if errs or warns:
+        findings_section = ('<section class="sec"><h2>错误与警告 <span class="cnt">（' + str(len(errs)) +
+                            ' 错误 · ' + str(len(warns)) + ' 警告）</span></h2>' + findings_html + '</section>')
+
+    n_fil = max(len(settings.get("filament_presets") or []),
+                len((stats.get("filaments") or [])), len(sync.get("filament_checks") or []))
+    fil_body = ('<div class="table-wrap"><table><thead><tr><th>#</th><th>切片耗材预设</th><th>材料</th><th class="num">用量</th>'
+                '<th>打印机耗材（AMS / 外挂）</th><th class="ctr">核对</th></tr></thead><tbody>'
+                + _filament_rows(job, sync) + '</tbody></table></div>')
+    fold_filaments = _fold("耗材与匹配", f"{n_fil} 项 · {_fmt_g(weight)} g", fil_body)
+
+    if sync and not sync.get("skipped") and sync.get("checked_at"):
+        ntxt = _nozzle_summary(sync) or "喷嘴未报告"
+        sync_meta = f"{sync.get('state_text') or sync.get('state') or '未知'} · 喷嘴 {ntxt}"
+    else:
+        sync_meta = "未同步"
+    fold_sync = _fold("打印机同步", sync_meta, _sync_html(sync))
+
+    checks = review.get("checks") or []
+    fold_checks = _fold("检查明细", f"{len(checks)} 项", _checks_body(review)) if checks else ""
+    wiki_ok = bool(wiki and wiki.get("ok"))
+    wiki_meta = f"{len(wiki.get('pages') or [])} 篇" if wiki_ok else "未查到"
+    fold_wiki = _fold("拓竹 Wiki 参考", wiki_meta, _wiki_html(wiki))
+
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -399,37 +564,17 @@ def build_card(cfg: dict, job: dict, job_dir: str | Path | None = None, *,
       <div class="pv">{preview_html}</div>
       <div class="metrics">{metrics_html}</div>
     </div>
+    {_quick_html(sync)}
   </div>
 
-  <section class="sec">
-    <h2>耗材与 AMS 匹配</h2>
-    <table>
-      <thead><tr><th>#</th><th>切片耗材预设</th><th>材料</th><th class="num">用量</th><th>打印机 AMS</th><th class="ctr">核对</th></tr></thead>
-      <tbody>
-{_filament_rows(job, sync)}
-      </tbody>
-    </table>
-  </section>
+  {changes_section}
+  {findings_section}
 
-  <section class="sec">
-    <h2>打印机同步</h2>
-    {_sync_html(sync)}
-  </section>
-
-  <section class="sec">
-    <h2>自动修正 <span class="cnt">（{len(changes)} 项）</span></h2>
-    {_changes_html(changes)}
-  </section>
-
-  <section class="sec">
-    <h2>错误与警告 <span class="cnt">（{len(review.get('errors') or [])} 错误 · {len(review.get('warnings') or [])} 警告）</span></h2>
-    {findings_html}
-    {_checks_html(review)}
-  </section>
-
-  <section class="sec" style="padding-bottom:8px">
-    <h2>拓竹 Wiki 参考</h2>
-    {_wiki_html(wiki)}
+  <section class="sec folds">
+    {fold_filaments}
+    {fold_sync}
+    {fold_checks}
+    {fold_wiki}
   </section>
 
   <div class="foot">
@@ -459,8 +604,26 @@ def summary_markdown(job: dict) -> str:
     lines = [f"### 切片检查卡 · {job.get('input', {}).get('name', '')}",
              f"- 状态：{report.get('status_label') or (STATUS_META.get(report.get('status') or '', ('—',))[0])}（{report.get('headline') or ''}）",
              f"- 打印机：{job.get('printer')} · 工艺：{(job.get('settings') or {}).get('process_preset')}"]
+    nozzle_txt = _nozzle_summary(report.get("sync") or {})
+    if nozzle_txt:
+        lines.append(f"- 喷嘴：{nozzle_txt}")
     if stats.get("predicted_time_s") or stats.get("weight_g") is not None:
         lines.append(f"- 预计时间：{format_duration(stats.get('predicted_time_s'))} · 耗材：{_fmt_g(stats.get('weight_g'))} g")
+    mapping = report.get("ams_mapping") or {}
+    if mapping:
+        by_fil = {int(c.get("filament") or 0): c
+                  for c in ((report.get("sync") or {}).get("filament_checks") or []) if c.get("slot") is not None}
+        parts = []
+        for k, v in sorted(mapping.items(), key=lambda kv: int(kv[0])):
+            ck = by_fil.get(int(k)) or {}
+            extra = _with_brand(ck.get("actual_material"), ck.get("actual_subtype"),
+                                ck.get("actual_brand")) if ck else ""
+            pt = ck.get("printer_temp") if ck else None
+            if isinstance(pt, list) and len(pt) == 2:
+                extra = (extra + " · " if extra else "") + f"{pt[0]}–{pt[1]}℃"
+            label = ck.get("slot_label") or "?"
+            parts.append(f"耗材 {k} → {label}" + (f"（{extra}）" if extra else "") + f"（slot {v}）")
+        lines.append("- 槽位映射：" + "；".join(parts))
     changes = report.get("changes") or []
     if changes:
         lines.append("- 自动修正：")

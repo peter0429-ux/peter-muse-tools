@@ -8,6 +8,7 @@
     "bin": "",
     "resources": "",
     "data_dir": "",
+    "user_dir": "",
     "use_xvfb": true,
     "timeout_s": 420
   },
@@ -28,7 +29,8 @@
       "process_preset": "0.20mm Standard @BBL X2D",
       "filament_preset": "Bambu PLA Basic @BBL X2D 0.4 nozzle",
       "engine_id": "",
-      "plate_type": ""
+      "plate_type": "",
+      "external_spool": "auto"
     },
     "a1": {
       "label": "拓竹 A1",
@@ -37,7 +39,8 @@
       "process_preset": "0.20mm Standard @BBL A1",
       "filament_preset": "Bambu PLA Basic @BBL A1",
       "engine_id": "",
-      "plate_type": ""
+      "plate_type": "",
+      "external_spool": "auto"
     }
   },
   "printer_sync": {

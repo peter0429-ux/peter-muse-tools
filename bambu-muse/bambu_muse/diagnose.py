@@ -9,7 +9,7 @@ from pathlib import Path
 from . import __version__
 from . import config as _config
 from .cloud import engine_status
-from .presets import PresetError, PresetLibrary
+from .presets import PresetError, PresetLibrary, find_user_preset_dirs
 from .studio import locate
 
 
@@ -57,9 +57,18 @@ def report(cfg: dict) -> dict:
     lib = None
     if profiles_dir is not None:
         try:
-            lib = PresetLibrary(profiles_dir)
+            extra = str((cfg.get("studio") or {}).get("user_dir") or "").strip()
+            udirs = find_user_preset_dirs(extra)
+            lib = PresetLibrary(profiles_dir, user_dirs=udirs)
+            n_user = sum(1 for n in lib.list("filament") if lib.origin("filament", n) == "user")
             add("preset_index", True,
-                f"machine {len(lib.list('machine'))} / process {len(lib.list('process'))} / filament {len(lib.list('filament'))}")
+                f"machine {len(lib.list('machine'))} / process {len(lib.list('process'))} / filament {len(lib.list('filament'))}"
+                f"（其中用户自建耗材预设 {n_user} 个）")
+            add("user_presets", True,
+                ("用户预设目录：" + "、".join(str(d) for d in udirs)) if udirs
+                else "未发现用户自建预设目录（只用 Studio 系统预设）；如你的自建预设不在默认位置，在 config.json 的 studio.user_dir 填目录",
+                "用户自建耗材预设（如“大简 PETG HF”）读不到时：确认 Studio 里保存过该预设，并把 studio.user_dir 指向 "
+                "~/.config/BambuStudio/user/<你的用户ID>（Flatpak 在 ~/.var/app/com.bambulab.BambuStudio/config/BambuStudio/user/…）")
         except PresetError as exc:
             add("preset_index", False, str(exc), "确认 studio.resources 指向的目录是完整安装的 resources")
 

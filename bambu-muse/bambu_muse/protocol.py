@@ -154,6 +154,11 @@ class StdioMcpTool:
     def __exit__(self, *exc) -> None:
         self._session.close()
 
+    @property
+    def alive(self) -> bool:
+        """下游子进程是否还活着（长连接复用前检查）。"""
+        return self._session.proc.poll() is None
+
     def list_tools(self, timeout: float = 30) -> list[dict]:
         res = self._session.request("tools/list", {}, timeout=timeout)
         return res.get("tools") or []

@@ -61,18 +61,25 @@ def cmd_presets(args) -> int:
     if studio.profiles_dir is None:
         print("找不到 Studio 的 profiles/BBL 目录，先在 config.json 里设 studio.resources", file=sys.stderr)
         return 2
-    lib = PresetLibrary(studio.profiles_dir)
+    lib = PresetLibrary(studio.profiles_dir, user_dirs=S.user_dirs_from_cfg(cfg))
     kind = args.kind
     query = args.query or ""
     if not query and args.printer:
         query = str((cfg.get("printers") or {}).get(args.printer, {}).get("model") or "")
     names = lib.list(kind, query)
+    user_names = [n for n in lib.list(kind) if lib.origin(kind, n) == "user"]
     if args.json:
-        _print_json({"kind": kind, "query": query, "count": len(names), "presets": names})
+        _print_json({"kind": kind, "query": query, "count": len(names), "presets": names,
+                     "user_presets": user_names, "user_dirs": [str(d) for d in lib.user_dirs]})
         return 0
     print(f"{kind} 预设（关键词 {query!r}，共 {len(names)} 个）：")
     for n in names:
-        print("  " + n)
+        mark = "  [用户] " if lib.origin(kind, n) == "user" else "  "
+        print(mark + n)
+    if user_names and query and not any(q in n.lower() for n in user_names for q in [query.lower()]):
+        print(f"用户自建预设（共 {len(user_names)} 个，不受关键词过滤）：")
+        for n in user_names[:30]:
+            print("  [用户] " + n)
     return 0
 
 
@@ -104,6 +111,12 @@ def cmd_slice(args) -> int:
     print(f"切片完成 [{label}]  job {view['job_id']}")
     print(f"  打印机    {view['printer']}   工艺 {view['process']}")
     print(f"  耗材      {', '.join(view['filaments'] or [])}")
+    mapping = rep.get("ams_mapping") or {}
+    if mapping:
+        checks = {int(c.get("filament") or 0): c.get("slot_label")
+                  for c in (rep.get("sync") or {}).get("filament_checks") or []}
+        parts = [f"{k}→{checks.get(int(k)) or '?'}（slot {v}）" for k, v in sorted(mapping.items(), key=lambda kv: int(kv[0]))]
+        print(f"  槽位      {'，'.join(parts)}")
     print(f"  预计时间  {view['predicted_time_text']}（{view['predicted_time_s']} 秒）   耗材 {view['weight_g']} g")
     print(f"  产物      {view['abs_gcode_3mf']}")
     if view.get("abs_preview_png"):
@@ -257,8 +270,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-arrange", action="store_true")
     sp.add_argument("--orient", action="store_true")
     sp.add_argument("--override", action="append", help="工艺参数覆盖 key=value，可重复")
-    sp.add_argument("--ams-slot", type=int, default=None, help="指定耗材 1 的 AMS 槽位（0=A1…15=D4）")
-    sp.add_argument("--no-auto-fix", action="store_true", help="关闭自动修正（不按 AMS 换预设、不自动排盘重切）")
+    sp.add_argument("--ams-slot", type=int, default=None, help="指定耗材 1 的槽位（0=A1…15=D4；254=单喷嘴外挂/双喷嘴左外挂，255=右外挂）")
+    sp.add_argument("--no-auto-fix", action="store_true", help="关闭自动修正（不按打印机实际材料换预设、不自动排盘重切）")
     sp.add_argument("--no-sync", action="store_true", help="跳过切片前的打印机同步核对")
     sp.add_argument("--no-wiki", action="store_true", help="跳过自动查拓竹 Wiki")
     sp.add_argument("--json", action="store_true")

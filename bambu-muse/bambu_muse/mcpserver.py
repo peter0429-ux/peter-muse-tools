@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import threading
 import time
 import traceback
@@ -23,6 +24,7 @@ from . import config as C
 from . import diagnose
 from . import jobs as J
 from . import slicer as S
+from . import sync
 from . import wiki as WK
 from . import workflow as W
 from .presets import PresetError
@@ -36,13 +38,18 @@ _SLICE_LOCK = threading.Lock()
 INSTRUCTIONS = (
     "bambu-muse：云电脑上的拓竹 3D 打印工具。切片由本机 Bambu Studio 命令行完成；"
     "派发/起打/状态/暂停走拓竹云（打印机保持云模式，Handy 照常可用，需要已安装云引擎）。"
-    "bambu_slice 是完整流程：先同步打印机实时状态（云引擎 get_status）核对 AMS 耗材与喷嘴是否和切片设置一致"
-    "（能自动改的会改并记入 changes；在线但对不上会拒绝切片并说明原因）→ 切片 → 自动检查（越界/空盘/悬垂/切片器警告）"
-    "并在可修正时自动重切 → 生成预览图、检查卡片 card.html、并实时查一遍拓竹 Wiki。"
+    "bambu_slice 是完整流程：先同步打印机实时状态（云引擎 get_status）核对耗材与喷嘴是否和切片设置一致"
+    "（AMS 槽位 A1–D4 与外挂料盘 254/255 都算候选；能自动改的会改并记入 changes；在线但对不上会拒绝切片并说明原因）"
+    "→ 切片 → 自动检查（越界/空盘/悬垂/切片器警告）并在可修正时自动重切 → 生成预览图、检查卡片 card.html、并实时查一遍拓竹 Wiki。"
     "bambu_slice 的返回是一张给用户看的检查承诺：一定把预览图/卡片、预计时间、耗材、改了什么（changes）和警告（warnings）"
     "如实转告用户，用户确认后才继续。流程：1) bambu_slice；2) 给用户看预览图与卡片并等确认；"
-    "3) bambu_preflight_print(job_id=...) 拿 preview_id（多色/指定槽位时带 report.ams_mapping 里的 ams_mapping）；"
-    "4) bambu_print(preview_id=..., confirm=true) 起打；5) bambu_status 看进度。"
+    "3) bambu_preflight_print(job_id=...) 拿 preview_id（传 job_id 会自动带上切片时核对出的槽位映射；"
+    "含外挂料盘 254/255 时只能用 ams_mapping，不能用 ams_slot）；"
+    "4) 紧接着 bambu_print(preview_id=..., confirm=true) 起打（槽位与 preflight 保持一致；也可只传 job_id，服务会复用该任务上次 preflight 的 preview_id 与槽位映射）；"
+    "5) bambu_status 看进度（spools 字段列出 AMS 与外挂料盘，带品牌名 brand 与型号 ID；nozzle_units / nozzle_summary 是"
+    "按打印机实际左右校正过的喷嘴（extruder 1=左主喷嘴、2=右辅助喷嘴，side_label 中文标签）——引擎自带的 markdown 里 "
+    "Right/Left extruder 标签与 X2D 实际左右相反，喷嘴左右一律以 nozzle_units / nozzle_summary 为准）。"
+    "双喷嘴机型（X2D/H2D）切片前会按打印机实际喷嘴流量（标准/高流量）和耗材所在槽位自动对齐 nozzle_volume_type 与 filament_map（1=左、2=右），避免起打后因喷嘴设置不一致暂停（05FE_803C）。"
     "起打、暂停、继续、停止都必须带 confirm=true，且这些调用会自动附带 Wiki 建议（wiki 字段）。"
     "需要查资料时用 bambu_wiki_search / bambu_wiki_read 读拓竹官方 wiki。"
 )
@@ -100,9 +107,10 @@ def t_printers(cfg: dict, args: dict) -> dict:
     printers = cfg.get("printers") or {}
     return {
         "default": cfg.get("default_printer"),
-        "printers": [{
+            "printers": [{
             "key": k, "label": v.get("label") or v.get("model"), "model": v.get("model"),
             "default_process": v.get("process_preset"), "default_filament": v.get("filament_preset"),
+            "external_spool": v.get("external_spool") or "auto",
         } for k, v in printers.items()],
     }
 
@@ -116,7 +124,10 @@ def t_list_presets(cfg: dict, args: dict) -> dict:
     if not query and args.get("printer"):
         query = str(_printer_conf(cfg, args["printer"]).get("model") or "")
     names = lib.list(kind, query)
-    return {"kind": kind, "query": query, "count": len(names), "presets": names[:80], "truncated": len(names) > 80}
+    all_user = [n for n in lib.list(kind) if lib.origin(kind, n) == "user"]
+    return {"kind": kind, "query": query, "count": len(names), "presets": names[:120], "truncated": len(names) > 120,
+            "user_presets": all_user[:120], "user_count": len(all_user),
+            "user_dirs": [str(d) for d in getattr(lib, "user_dirs", [])]}
 
 
 def _env(cfg: dict):
@@ -247,11 +258,88 @@ _ENGINE_WIKI_ACTION = {
 }
 
 
+def _spool_row(t: dict) -> dict:
+    return {k: t.get(k) for k in ("slot", "label", "material", "subtype", "filament_id", "color", "remain",
+                                  "brand", "brand_preset", "brand_source", "brand_note", "brand_ok",
+                                  "temp_min", "temp_max", "external")}
+
+
+def _spools_view(snap: dict) -> dict:
+    """给 Muse 看的耗材位置汇总：AMS 已装槽位 + 外挂料盘（254/255，含空位）+ 全部已装料位置。"""
+    loaded = sync.loaded_spools(snap)
+    out = {
+        "ok": bool(snap.get("ok")),
+        "online": bool(snap.get("online")),
+        "state": snap.get("state"),
+        "state_text": snap.get("state_text"),
+        "nozzles": snap.get("nozzles") or [],
+        "nozzle_units": snap.get("nozzle_units") or [],
+        "nozzle_summary": snap.get("nozzle_summary") or "",
+        "ams": [_spool_row(t) for t in (snap.get("trays") or []) if t.get("loaded")],
+        "external": [_spool_row(t) for t in (snap.get("external") or [])],
+        "loaded": [_spool_row(t) for t in loaded],
+    }
+    if not snap.get("ok") and snap.get("reason"):
+        out["reason"] = snap.get("reason")
+    return out
+
+
 def t_status(cfg: dict, args: dict) -> dict:
-    a = {}
+    a: dict = {"format": "json"}
     if args.get("printer"):
         a["printer"] = args["printer"]
-    return _attach_wiki(cfg, _engine_call(cfg, "get_status", a), "status", printer=args.get("printer"))
+    if args.get("detailed"):
+        a["detailed"] = True
+    out = _engine_call(cfg, "get_status", a)
+    if isinstance(out, dict) and "__content__" not in out:
+        key = str(args.get("printer") or cfg.get("default_printer") or "")
+        raw = sync._parse_status_text(out.get("text") or "")
+        snap = None
+        if isinstance(raw, dict):
+            snap = sync.parse_status(raw, printer_key=key, engine_printer=key, model=_printer_model(cfg, args.get("printer")))
+        elif out.get("ok") and key in (cfg.get("printers") or {}):
+            snap = sync.fetch_snapshot(cfg, key)   # 引擎文本不是单个 JSON（例如多台打印机前缀）→ 单独取一次解析
+        if snap is not None:
+            try:
+                _st, lib = _env(cfg)
+                sync.attach_brands(snap, lib, model=_printer_model(cfg, args.get("printer")))
+            except Exception:  # noqa: BLE001  预设库不可用时不拦状态查询
+                pass
+            out["spools"] = _spools_view(snap)
+            out["nozzles"] = snap.get("nozzles") or []
+            out["nozzle_units"] = snap.get("nozzle_units") or []
+            out["nozzle_summary"] = snap.get("nozzle_summary") or ""
+            if isinstance(out.get("text"), str):
+                out["text"] = sync.correct_engine_nozzle_text(out["text"], snap)
+    return _attach_wiki(cfg, out, "status", printer=args.get("printer"))
+
+
+def _extract_preview_id(out) -> str:
+    """从引擎 preflight 返回里取 preview_id（structuredContent 或文本 JSON）。"""
+    if not isinstance(out, dict):
+        return ""
+    st = out.get("structured")
+    if isinstance(st, dict):
+        for k in ("preview_id", "previewId"):
+            if st.get(k):
+                return str(st[k])
+        echo = st.get("echo") if isinstance(st.get("echo"), dict) else {}
+        if echo.get("preview_id"):
+            return str(echo["preview_id"])
+    txt = str(out.get("text") or "")
+    m = re.search(r'"preview_id"\s*:\s*"([^"]+)"', txt)
+    if m:
+        return m.group(1)
+    m = re.search(r"preview_id\s*[:=]\s*([A-Za-z0-9._-]+)", txt)
+    return m.group(1) if m else ""
+
+
+def _job_gcode_file(cfg: dict, job: dict) -> str:
+    """从已切片任务记录中取 G-code 路径；preflight 和 print 必须使用同一产物。"""
+    rel = ((job.get("artifacts") or {}).get("gcode_3mf") or "")
+    if not rel:
+        raise ToolError(f"job {job.get('job_id')!r} 缺少 .gcode.3mf 产物记录，无法打印")
+    return str(C.jobs_dir(cfg) / job["job_id"] / rel)
 
 
 def t_preflight(cfg: dict, args: dict) -> dict:
@@ -265,18 +353,47 @@ def t_preflight(cfg: dict, args: dict) -> dict:
         job = J.load(cfg, str(args["job_id"]))
         if not job or job.get("status") != "sliced":
             raise ToolError(f"job {args['job_id']!r} 不存在或未切片成功")
-        eng_args.setdefault("file", str(C.jobs_dir(cfg) / job["job_id"] / job["artifacts"]["gcode_3mf"]))
-        # 切片时若已核对出 AMS 槽位映射，默认带上（多色/指定槽位时不用重复猜）
+        eng_args.setdefault("file", _job_gcode_file(cfg, job))
+        # 切片时若已核对出槽位映射，默认带上（多色/指定槽位时不用重复猜）。
+        # 外挂料盘（254/255）或映射不止一项时用 ams_mapping；云引擎的 ams_slot 只接受 0–15。
         mapping = ((job.get("report") or {}).get("ams_mapping") or {})
         if mapping and "ams_slot" not in eng_args and "ams_mapping" not in eng_args:
-            if len(mapping) == 1 and mapping.get("1") is not None:
-                eng_args["ams_slot"] = int(mapping["1"])
-            elif len(mapping) > 1:
-                eng_args["ams_mapping"] = {str(k): int(v) for k, v in mapping.items()}
+            norm = {str(k): int(v) for k, v in mapping.items()}
+            if len(norm) == 1 and norm.get("1") is not None and 0 <= norm["1"] <= 15:
+                eng_args["ams_slot"] = norm["1"]
+            else:
+                eng_args["ams_mapping"] = norm
         names = (job.get("settings") or {}).get("filament_presets") or []
         if names:
             material = str(names[0]).split(" @")[0].split()[-1] if " " in str(names[0]) else ""
-    out = _engine_call(cfg, "preflight_print", eng_args)
+    try:
+        out = _engine_call(cfg, "preflight_print", eng_args)
+    except ToolError as exc:
+        msg = str(exc)
+        ext_used = any(sync.is_external(v) for v in (eng_args.get("ams_mapping") or {}).values()) \
+            if isinstance(eng_args.get("ams_mapping"), dict) else False
+        if ext_used and ("external" in msg.lower() or "外挂" in msg):
+            raise ToolError(
+                msg + "\n提示：云引擎 preflight 只从状态里的 vir_slot 读外挂料盘（X/H/P2 系列）；"
+                      "如果这台机器只在 vt_tray 上报外挂料盘（A1/P1 等），引擎会误判为外挂没装料。"
+                      "bambu_status 的 spools.external 能看到本工具解析到的外挂料盘；"
+                      "这种情况可先用 AMS 槽位打印，或改用 bambu_engine_call 走引擎原生命令。") from exc
+        raise
+    pv = _extract_preview_id(out)
+    if pv:
+        if isinstance(out, dict) and "__content__" not in out:
+            out.setdefault("preview_id", pv)
+        # 落盘到 job.json：后续 bambu_print 即使没显式带 preview_id 也能取回，并按 preflight 的槽位映射起打
+        if args.get("job_id"):
+            job = J.load(cfg, str(args["job_id"]))
+            if job:
+                job.setdefault("print", {})["preflight"] = {
+                    "preview_id": pv, "at": sync.now_text(),
+                    "ams_slot": eng_args.get("ams_slot"),
+                    "ams_mapping": eng_args.get("ams_mapping"),
+                    "file": eng_args.get("file"),
+                }
+                J.save(cfg, job)
     return _attach_wiki(cfg, out, "preflight", printer=args.get("printer") or eng_args.get("printer"), material=material)
 
 
@@ -284,7 +401,7 @@ def _confirm_action(cfg: dict, args: dict, tool: str, wiki_action: str = "") -> 
     _need_confirm(args)
     eng_args = dict(args.get("arguments") or {})
     for k, v in args.items():
-        if k in ("confirm", "arguments", "preview_id") or v is None:
+        if k in ("confirm", "arguments", "preview_id", "job_id") or v is None:
             continue
         eng_args.setdefault(k, v)
     if args.get("preview_id"):
@@ -293,8 +410,50 @@ def _confirm_action(cfg: dict, args: dict, tool: str, wiki_action: str = "") -> 
     return _attach_wiki(cfg, out, wiki_action, printer=eng_args.get("printer")) if wiki_action else out
 
 
+def _is_preview_error(msg: str) -> bool:
+    low = str(msg or "").lower()
+    return any(w in low for w in ("preview", "预览")) and any(
+        w in low for w in ("not found", "expired", "invalid", "unknown", "找不到", "过期", "无效", "失效"))
+
+
+_PREVIEW_HINT = ("\n提示：preview_id 只在一次 preflight_print 之后有效（由常驻引擎进程保存）。"
+                 "请立刻重新调用 bambu_preflight_print(job_id=...) 拿新的 preview_id，"
+                 "紧接着 bambu_print(preview_id=..., confirm=true)，中间不要重启服务或引擎。")
+
+
 def t_print(cfg: dict, args: dict) -> dict:
-    return _confirm_action(cfg, args, "print_file", "print")
+    a = dict(args)
+    # 无论 preview_id 是显式传入还是从 job 复用，都必须把同一个 G-code 文件传给引擎。
+    # 云引擎 print_file 同时要求 file 与 preview_id；只传 preview_id 会报 file=undefined。
+    if a.get("job_id"):
+        job = J.load(cfg, str(a["job_id"]))
+        if not job or job.get("status") != "sliced":
+            raise ToolError(f"job {a['job_id']!r} 不存在或未切片成功")
+        eng_args = dict(a.get("arguments") or {})
+        eng_args.setdefault("file", _job_gcode_file(cfg, job))
+        a["arguments"] = eng_args
+        # 没显式给 preview_id 时，复用该任务上次 preflight 的 preview_id 与槽位映射。
+        if not a.get("preview_id"):
+            pf = (job.get("print") or {}).get("preflight") or {}
+            if pf.get("preview_id"):
+                a["preview_id"] = pf["preview_id"]
+                for k in ("ams_slot", "ams_mapping"):
+                    if a.get(k) is None and pf.get(k) is not None:
+                        a[k] = pf[k]
+    if not a.get("preview_id") and not (a.get("arguments") or {}).get("preview_id"):
+        raise ToolError("缺少 preview_id：先调用 bambu_preflight_print(job_id=...) 拿 preview_id，"
+                        "再立刻调用 bambu_print(job_id=..., preview_id=..., confirm=true)（引擎的 preview_id 只存在于"
+                        "同一个引擎进程内，中间不要重启服务）。")
+    try:
+        out = _confirm_action(cfg, a, "print_file", "print")
+    except ToolError as exc:
+        if _is_preview_error(str(exc)):
+            raise ToolError(str(exc) + _PREVIEW_HINT) from exc
+        raise
+    # 引擎把「preview_id 无效/过期」作为 isError 结果返回（而不是抛错）时，同样补上处理提示
+    if isinstance(out, dict) and out.get("ok") is False and _is_preview_error(out.get("text") or ""):
+        raise ToolError(str(out.get("text") or "") + _PREVIEW_HINT)
+    return out
 
 
 def t_pause(cfg: dict, args: dict) -> dict:
@@ -330,6 +489,23 @@ def t_engine_call(cfg: dict, args: dict) -> dict:
         raise ToolError(f"{tool} 是打印机控制/不可逆动作，必须显式传 confirm=true 才会执行。")
     eng_args = args.get("arguments") or {}
     out = _engine_call(cfg, tool, eng_args)
+    if tool == "get_status" and isinstance(out, dict) and "__content__" not in out:
+        txt = str(out.get("text") or "")
+        if "**Nozzles:**" in txt:
+            key = str((eng_args or {}).get("printer") or cfg.get("default_printer") or "")
+            try:
+                snap = sync.fetch_snapshot(cfg, key)
+            except Exception:  # noqa: BLE001
+                snap = None
+            if snap and snap.get("ok"):
+                try:
+                    _st, lib = _env(cfg)
+                    sync.attach_brands(snap, lib, model=_printer_model(cfg, key))
+                except Exception:  # noqa: BLE001
+                    pass
+                out["text"] = sync.correct_engine_nozzle_text(txt, snap)
+                out["nozzle_units"] = snap.get("nozzle_units") or []
+                out["nozzle_summary"] = snap.get("nozzle_summary") or ""
     action = _ENGINE_WIKI_ACTION.get(tool, "")
     if action:
         _attach_wiki(cfg, out, action, printer=eng_args.get("printer") if isinstance(eng_args, dict) else None)
@@ -382,7 +558,7 @@ TOOLS: list[dict] = [
         "printer": P("string", "按打印机过滤（x2d / a1）"),
         "kind": P("string", "machine / process / filament，默认 process", enum=["machine", "process", "filament"]),
         "query": P("string", "名称关键词，如 '0.16' 或 'PLA'")}),
-     "description": "列出本机 Bambu Studio 自带的切片预设，用于给 bambu_slice 的 process / filaments 参数挑名字。"},
+     "description": "列出本机 Bambu Studio 的切片预设（系统自带 + 用户自建预设，如“大简 PETG HF @Bambu Lab X2D 0.4 nozzle”），用于给 bambu_slice 的 process / filaments 参数挑名字。返回 presets（按 query 过滤，含系统+用户）与 user_presets（全部用户自建预设，不受 query 过滤）、user_dirs（扫描到的用户预设目录）。"},
     {"name": "bambu_upload_model", "handler": t_upload_model, "inputSchema": _schema({
         "filename": P("string", "文件名（带扩展名，.stl/.3mf/.step/.obj）"),
         "content_base64": P("string", "文件内容的 base64")}, ["filename", "content_base64"]),
@@ -398,12 +574,12 @@ TOOLS: list[dict] = [
         "arrange": P("boolean", "自动排盘，默认 true"),
         "orient": P("boolean", "自动定向，默认 false（保持模型原朝向）"),
         "overrides": P("object", "工艺参数覆盖，如 {\"sparse_infill_density\":\"15%\",\"enable_support\":true}"),
-        "ams_slot": P("integer", "指定耗材 1 用哪个 AMS 槽位（0=A1…15=D4）；不传则按 AMS 实测自动匹配"),
-        "ams_mapping": P("object", "多色：指定每个耗材（1 基）用哪个 AMS 槽位，如 {\"1\":0,\"2\":3}"),
-        "auto_fix": P("boolean", "允许自动修正（按 AMS 实际材料切换耗材预设、越界时自动排盘重切），默认 true"),
-        "sync": P("boolean", "切片前先同步打印机状态并核对 AMS 耗材/喷嘴，默认 true"),
+        "ams_slot": P("integer", "指定耗材 1 用哪个槽位：0=A1…15=D4（AMS），或 254（单喷嘴机型外挂 / 双喷嘴左外挂）/ 255（双喷嘴右外挂）；不传则按打印机实测（AMS + 外挂料盘）自动匹配"),
+        "ams_mapping": P("object", "多色：指定每个耗材（1 基）用哪个槽位，如 {\"1\":0,\"2\":3}；外挂料盘填 254/255"),
+        "auto_fix": P("boolean", "允许自动修正（按打印机实际材料切换耗材预设、越界时自动排盘重切），默认 true"),
+        "sync": P("boolean", "切片前先同步打印机状态并核对 AMS / 外挂料盘耗材与喷嘴，默认 true"),
         "wiki": P("boolean", "切片后实时查一遍拓竹 Wiki 并附在卡片里，默认 true")}),
-     "description": "完整切片流程：同步打印机实时状态核对 AMS 耗材/喷嘴（不一致且可自动修正会记录并在返回里说明，在线但对不上会拒绝切片）→ Bambu Studio 无头切片 → 自动检查（越界/空盘/悬垂无支撑/切片器警告，可修正自动重切）→ 生成预览图与 HTML 检查卡片并实时查 Wiki。返回结构化检查报告、changes（改了什么）、warnings/errors、ams_mapping、预览图（PNG）与卡片路径。只切片，不碰打印机。"},
+     "description": "完整切片流程：同步打印机实时状态核对耗材（AMS 槽位 + 外挂料盘 254/255 都参与；按槽位上报的 filament_id 核对品牌/型号，不一致时 auto_fix 自动换成同型号预设，如“大简 PETG HF”；本机没有该型号预设时退回按材料/子类型选并给警告）与喷嘴（不一致且可自动修正会记录并在返回里说明，在线但对不上会拒绝切片）→ Bambu Studio 无头切片 → 自动检查（越界/空盘/悬垂无支撑/切片器警告，可修正自动重切）→ 生成预览图与 HTML 检查卡片并实时查 Wiki。返回结构化检查报告、changes（改了什么）、warnings/errors、ams_mapping（槽位 0–15 或外挂 254/255）、预览图（PNG）与卡片路径。只切片，不碰打印机。"},
     {"name": "bambu_jobs", "handler": t_jobs, "inputSchema": _schema({
         "limit": P("integer", "最多返回条数，默认 20")}),
      "description": "列出最近的切片/打印任务。"},
@@ -411,22 +587,24 @@ TOOLS: list[dict] = [
         "job_id": P("string", "任务 id")}, ["job_id"]),
      "description": "查看单个任务的完整记录（输入、预设、统计、产物路径）。"},
     {"name": "bambu_status", "handler": t_status, "inputSchema": _schema({
-        "printer": P("string", "引擎里的打印机标识（add_printer 时的 id）；只有一台时可省略")}),
-     "description": "实时打印状态：进度、层、剩余时间、喷嘴/热床温度、AMS 耗材、错误码（走云引擎 get_status）。自动附带对应机型的 wiki 排查页。"},
+        "printer": P("string", "引擎里的打印机标识（add_printer 时的 id）；只有一台时可省略"),
+        "detailed": P("boolean", "让打印机重新推送一次完整状态（较慢但更新，默认用缓存)")}),
+     "description": "实时打印状态：进度、层、剩余时间、喷嘴/热床温度、AMS 与外挂料盘耗材、错误码（走云引擎 get_status，format=json）。返回的 spools 字段已解析好：ams=已装料的 AMS 槽位、external=外挂料盘（slot 254/255，含空位）、loaded=打印机上所有装料位置（AMS+外挂）；每个位置带 brand（品牌名，如“大简”）、brand_preset（反查到的预设名）、brand_note（查不到品牌时的原因说明）。nozzle_units / nozzle_summary 是按打印机实际左右校正的喷嘴信息（extruder 1=左主喷嘴、2=右辅助喷嘴，side_label 为中文标签）；喷嘴左右以它为准，不要用引擎 markdown 里的 Right/Left extruder 标签。自动附带对应机型的 wiki 排查页。"},
     {"name": "bambu_preflight_print", "handler": t_preflight, "inputSchema": _schema({
         "job_id": P("string", "把该任务的 .gcode.3mf 作为待打印文件传给引擎"),
         "printer": P("string", "打印机标识"),
         "arguments": P("object", "原样透传给引擎 preflight_print 的参数（参数名以 bambu_engine_tools 为准）")}, extra=True),
-     "description": "打印前检查（耗材匹配、AMS 槽位、用量），返回一次性 preview_id；不上传、不起打。传 job_id 时会自动带上切片时核对出的 ams_slot / ams_mapping；附带 wiki 提醒。"},
+     "description": "打印前检查（耗材匹配、槽位、用量），返回一次性 preview_id；不上传、不起打。传 job_id 时会自动带上切片时核对出的槽位映射：AMS 单槽用 ams_slot，多色或外挂料盘（254/255）用 ams_mapping（引擎的 ams_slot 不接受外挂）；preview_id 会同时记到 job.json 里。引擎会话常驻，随后单独调 bambu_print 仍能识别这个 preview_id；附带 wiki 提醒。"},
     {"name": "bambu_print", "handler": t_print, "inputSchema": _schema({
         "confirm": P("boolean", "必须显式 true 才会起打"),
-        "preview_id": P("string", "bambu_preflight_print 返回的 preview_id"),
+        "preview_id": P("string", "bambu_preflight_print 返回的 preview_id（必须与 preflight 在同一次服务运行内；不传但传了 job_id 时用该 job 上次 preflight 的结果）"),
+        "job_id": P("string", "切片任务 id（可选；自动带上该 job 的 .gcode.3mf；未传 preview_id 时复用上次 preflight 的 preview_id 与槽位映射）"),
         "printer": P("string", "打印机标识（可选）"),
         "plate": P("integer", "盘号（可选）"),
-        "ams_slot": P("integer", "单色：AMS 槽位 0=A1 … 15=D4"),
-        "ams_mapping": P("object", "多色：{项目耗材编号: AMS 槽位}，必须与 preflight 一致"),
+        "ams_slot": P("integer", "单色：AMS 槽位 0=A1 … 15=D4；外挂料盘不能用 ams_slot，请改用 ams_mapping {\"1\":254/255}"),
+        "ams_mapping": P("object", "槽位映射 {项目耗材编号: 槽位}，必须与 preflight 一致；AMS 用 0–15，外挂料盘用 254（单喷嘴/左）或 255（右）"),
         "arguments": P("object", "其它透传给引擎 print_file 的参数")}, ["confirm"]),
-     "description": "通过拓竹云起打已 preflight 的切片文件（走引擎 print_file）。必须 confirm=true。返回 print_outcome，并附带起打前该看的 wiki 提醒。"},
+     "description": "通过拓竹云起打已 preflight 的切片文件（走引擎 print_file）。必须 confirm=true。推荐同时传 job_id 与 preview_id：job_id 自动提供 .gcode.3mf 路径，避免引擎缺少必填 file 参数。preview_id 来自 bambu_preflight_print（同一个常驻引擎进程内有效；也可只传 job_id 复用该任务上次 preflight）。返回 print_outcome，并附带起打前该看的 wiki 提醒。"},
     {"name": "bambu_pause", "handler": t_pause, "inputSchema": _schema({
         "confirm": P("boolean", "必须显式 true"), "printer": P("string", "打印机标识"),
         "arguments": P("object", "透传参数")}, ["confirm"]),

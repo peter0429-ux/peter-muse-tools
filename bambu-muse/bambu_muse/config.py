@@ -22,6 +22,9 @@ DEFAULTS = {
         "resources": "",
         # 每次传给 bambu-studio 的独立数据目录（留空 = 任务目录下 data/）
         "data_dir": "",
+        # 用户自建预设目录（含 filament/ machine/ process/）；留空 = 自动探测
+        # Linux: ~/.config/BambuStudio/user/<uid> 或 Flatpak 的 ~/.var/app/com.bambulab.BambuStudio/config/…
+        "user_dir": "",
         "use_xvfb": True,
         "timeout_s": 420,
     },
@@ -45,6 +48,8 @@ DEFAULTS = {
             # 这时 PETG/ABS 等会报 "Filaments are not compatible with the plate type"。
             # 常见值：Textured PEI Plate / High Temp Plate / Cool Plate SuperTack
             "plate_type": "",
+            # 外挂料盘（slot 254/255）参与自动匹配："auto"（默认）或 "off"（只用 AMS；显式指定 254/255 不受影响）
+            "external_spool": "auto",
             "machine_preset": "Bambu Lab X2D 0.4 nozzle",
             "process_preset": "0.20mm Standard @BBL X2D",
             "filament_preset": "Bambu PLA Basic @BBL X2D 0.4 nozzle",
@@ -54,12 +59,13 @@ DEFAULTS = {
             "model": "A1",
             "engine_id": "",
             "plate_type": "",
+            "external_spool": "auto",
             "machine_preset": "Bambu Lab A1 0.4 nozzle",
             "process_preset": "0.20mm Standard @BBL A1",
             "filament_preset": "Bambu PLA Basic @BBL A1",
         },
     },
-    # 切片前同步打印机状态（云引擎 get_status）并按 AMS 实际耗材核对
+    # 切片前同步打印机状态（云引擎 get_status）并按 AMS / 外挂料盘实际耗材核对
     "printer_sync": {
         "enabled": True,
         "engine_timeout_s": 25,

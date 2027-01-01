@@ -6,4 +6,4 @@
   * 对外：一个带 Bearer Token 的 Streamable HTTP MCP 端点，Muse 远程就能调
 """
 
-__version__ = "0.2.0"
+__version__ = "0.6.4"
