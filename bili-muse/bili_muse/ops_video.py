@@ -75,8 +75,9 @@ def upload_video(
     reprint_source: str | None = None,
     no_reprint: bool = False,
     yes: bool = False,
+    account: str | None = None,
 ) -> dict:
-    creds = require_creds()
+    creds = require_creds(account)
     site = cred_site(creds)
 
     file_path = _existing_file(file, "视频文件")
@@ -137,7 +138,7 @@ def upload_video(
         },
     }
     if not yes:
-        return dry_run("upload_video", summary, preview, site=site)
+        return dry_run("upload_video", summary, preview, site=site, account=creds)
 
     res = run_lib(
         _upload_async(
@@ -161,7 +162,7 @@ def upload_video(
                 result[key] = res[key]
     else:
         result["raw"] = str(res)[:300]
-    return done("upload_video", summary, result, site=site)
+    return done("upload_video", summary, result, site=site, account=creds)
 
 
 def _human_size(n: int) -> str:

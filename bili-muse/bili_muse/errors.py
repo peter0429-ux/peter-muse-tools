@@ -8,6 +8,7 @@
     4  B 站接口返回业务错误
     5  网络错误（超时、连不上、HTTP 5xx）
     6  触发风控 / 被限流
+    7  需要人工完成验证码（captcha_required；不绕过验证码）
 """
 
 from __future__ import annotations
@@ -57,6 +58,17 @@ class NetworkError(BiliMuseError):
 class RiskControlError(BiliMuseError):
     kind = "risk"
     exit_code = 6
+
+
+class CaptchaRequiredError(BiliMuseError):
+    """需要用户人工完成极验/图形验证码，或缺少/失效的验证码参数。
+
+    本工具不自动破解、不绕过验证码；只透传用户在官方验证页或本地辅助页
+    人工完成后得到的参数。
+    """
+
+    kind = "captcha_required"
+    exit_code = 7
 
 
 # 常见 B 站业务错误码对应的提示

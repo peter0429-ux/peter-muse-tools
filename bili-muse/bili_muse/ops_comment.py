@@ -23,6 +23,7 @@ def reply_comment(
     parent: str | None = None,
     root: str | None = None,
     yes: bool = False,
+    account: str | None = None,
 ) -> dict:
     """
     评论规则：
@@ -30,7 +31,7 @@ def reply_comment(
       - parent=R,   root=None（或 =parent）→ 回复评论 R（此时 root=parent=R）
       - parent=P,   root=R（R != P）      → 回复楼中楼：根评论 R 下的评论 P
     """
-    creds = require_creds()
+    creds = require_creds(account)
     site = cred_site(creds)
     bvid_norm = extract_bvid(bvid)
     if not isinstance(text, str) or not text.strip():
@@ -42,7 +43,7 @@ def reply_comment(
     if parent_id is not None and root_id is None:
         root_id = parent_id
 
-    client = BiliClient(creds["cookies"])
+    client = BiliClient(creds["cookies"], site=site)
     try:
         video = fetch_video(client, bvid_norm)
     finally:
@@ -61,7 +62,7 @@ def reply_comment(
         "comment": {"text": text, "root": root_id, "parent": parent_id},
     }
     if not yes:
-        return dry_run("reply_comment", summary, preview, site=site)
+        return dry_run("reply_comment", summary, preview, site=site, account=creds)
 
     res = run_lib(_send_comment_async(creds, video["aid"], text, root_id, parent_id))
     result = {"video_bvid": video["bvid"], "aid": video["aid"]}
@@ -69,7 +70,7 @@ def reply_comment(
         for key in ("rpid", "rpid_str", "root", "parent", "dialog"):
             if key in res and not isinstance(res[key], (dict, list)):
                 result[key] = res[key]
-    return done("reply_comment", summary, result, site=site)
+    return done("reply_comment", summary, result, site=site, account=creds)
 
 
 async def _send_comment_async(creds: dict, aid: int, text: str, root: int | None, parent: int | None):

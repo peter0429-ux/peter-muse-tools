@@ -310,3 +310,10 @@ test/                 无外部依赖的自动化测试
 代码以 MIT 许可发布，见 [LICENSE](LICENSE)。请求加密、部分工具实现和接口知识参考 / 改编自 MIT 许可的 [netease-music-mcp](https://github.com/a2tem1sia/netease-music-mcp) 和 [NeteaseCloudMusicApi](https://github.com/Binaryify/NeteaseCloudMusicApi)；二维码编码器来自 [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator)。完整版权和许可证文本见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 以及项目内的许可证文件。
 
 网易云音乐及相关标识归其权利人所有。本项目与网易、Meta 无关。
+
+## 已知问题（Known Issues）
+
+- **登录会过期**：二维码约 5 分钟过期；`MUSIC_U` 一般几周到几个月有效，过期后重新扫码 `login`。
+- **海外 IP 可能被限**：部分海外 IP 会拿到加密数据，工具会尝试切换 weapi/eapi；仍失败时需换到网易云可正常访问的网络环境。
+- **版权下架不是操作失败**：歌曲可能因版权标记 `unavailable: true`，加歌单前先核对可用性。
+- **不支持 OAuth**：静态 Bearer 认证；只允许 OAuth 的入口无法直接接入，可在支持自定义请求头的 MCP 客户端中使用。

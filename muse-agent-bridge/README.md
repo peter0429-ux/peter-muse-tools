@@ -353,3 +353,11 @@ examples/providers/         provider JSON 示例
 ## 许可
 
 MIT。见 [LICENSE](LICENSE)。
+
+## 已知问题（Known Issues）
+
+- **锁文件 PID 复用（已修复）**：旧版在进程死后锁未释放、PID 被无关进程复用时可能误判锁被占用；本次更新在 Linux 上校验 `/proc/<pid>/cmdline` 确认是 bridge 本身才算持锁。非 Linux 无 `/proc` 时保持保守判定。
+- **不支持 OAuth / Responses API**：静态 Bearer 认证，不支持 OpenAI Responses API 与任意自定义 agent HTTP 协议；可用 Chat Completions 兼容端点或 CLI 包装。
+- **shell 不是沙箱**：`shell` 工具与 CLI agent 可访问服务账号可达文件并联网，只给可信 provider 开，最好低权限/容器运行。
+- **结果可能截断**：`maxResultChars`/`maxToolOutputChars`/`maxSteps` 等限制会生效并在相应位置标记。
+- **外部 provider 额度**：免费额度用完会返回 429/403（如每日 neurons 上限），需等重置或换 provider，不要反复重试。

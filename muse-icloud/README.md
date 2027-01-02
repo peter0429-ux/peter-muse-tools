@@ -200,3 +200,10 @@ muse-icloud rm /muse-icloud-test --yes
 rm -rf ~/.local/share/muse-icloud ~/.local/bin/muse-icloud ~/.config/muse-icloud
 # 并删除 ~/.bashrc / ~/.profile 里 "# muse-icloud PATH" 那一行
 ```
+
+## 已知问题（Known Issues）
+
+- **两步验证反复出现**：验证码过期/已用过会触发 `NEED_2FA`，重新触发新验证码后立刻输入，或改用 App 专用密码；应用专用密码路线在部分账号上可能失败，优先主密码+两步验证。
+- **区域判定**：默认 `--region auto` 先试国际区再试中国区；判定不对时显式指定 `--region cn` 或 `--region global`。
+- **上游操作失败**：上传/下载/移动/删除失败看返回的 `message`/`detail`，稍后重试；大文件与小文件批量传输速度受 iCloud 接口限制。
+- **远程路径规范**：路径以 `/` 开头代表 Drive 根目录，不支持 `..`。

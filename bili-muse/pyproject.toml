@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bili-muse"
-version = "0.2.1"
-description = "给 muse 的 B 站账号操作命令行工具：视频投稿、私信、分享视频卡片、回复评论（直接调接口，不操作浏览器）"
+version = "0.5.1"
+description = "给 muse 的 B 站账号操作命令行工具：多账号/标签、历史、私信分享、收藏夹、稍后观看、统一推送、投稿与评论（直接调接口，不操作浏览器）"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

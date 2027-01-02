@@ -111,6 +111,7 @@ class BiliClient:
         *,
         params: dict | None = None,
         data: dict | None = None,
+        files: dict | None = None,
         json_body=None,
         headers: dict | None = None,
         wbi: bool = False,
@@ -135,6 +136,7 @@ class BiliClient:
                 url,
                 params=query or None,
                 data=data,
+                files=files,
                 json=json_body,
                 headers=hdrs,
                 timeout=timeout or self.timeout,
@@ -172,6 +174,55 @@ class BiliClient:
         if not isinstance(payload, dict):
             raise ApiError("B 站返回了无法识别的数据结构")
         return payload
+
+    def get_bytes(
+        self,
+        url: str,
+        *,
+        params: dict | None = None,
+        headers: dict | None = None,
+        use_cookies: bool = False,
+        timeout: float | None = None,
+    ) -> bytes:
+        """下载原始字节内容（字幕 JSON、雪碧图等），复用相同的 HTTP/风控错误归一化。"""
+        hdrs: dict[str, str] = {}
+        if headers:
+            hdrs.update(headers)
+        if use_cookies and self.cookies:
+            hdrs["Cookie"] = cookie_header(self.cookies)
+
+        try:
+            resp = self._http.request(
+                "GET",
+                url,
+                params=params or None,
+                headers=hdrs,
+                timeout=timeout or self.timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise NetworkError(
+                f"请求超时：{url.split('?', 1)[0]}",
+                hint="检查网络后重试",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise NetworkError(
+                f"网络请求失败：{type(exc).__name__}: {exc}",
+                hint="检查云电脑的网络/代理后重试",
+            ) from exc
+
+        if resp.status_code == 412:
+            raise RiskControlError(
+                "触发 B 站风控（HTTP 412）",
+                code=412,
+                hint="立即停止本轮操作，等一段时间再试；不要并发、不要批量发送",
+            )
+        if resp.status_code >= 400:
+            raise NetworkError(
+                f"B 站返回 HTTP {resp.status_code}",
+                code=resp.status_code,
+                hint="稍后重试；若持续出现可能是风控或链接已过期",
+            )
+        return resp.content
 
     def data(self, method: str, url: str, **kwargs) -> object:
         """请求并校验顶层 code == 0，返回 data 字段。"""

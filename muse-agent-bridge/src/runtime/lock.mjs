@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, readFileSync } from "node:fs";
 import { bridgePaths } from "../config.mjs";
 import { ensureDir, pathExists } from "../util/fs.mjs";
 
@@ -14,12 +14,25 @@ function pidIsAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     if (error.code === "ESRCH") return false;
-    if (error.code === "EPERM") return true;
-    return true;
+    // EPERM only means the pid exists but is not ours to signal; it may be
+    // an unrelated process that reused the pid after a reboot. Fall through
+    // to the cmdline check below instead of treating the lock as held.
+    if (error.code !== "EPERM") return true;
   }
+  // The pid may have been reused by an unrelated process after the bridge
+  // died without releasing its lock. On Linux, verify the process really is
+  // the bridge before treating the lock as held; if the cmdline cannot be
+  // read, stay conservative and treat it as alive.
+  if (pid === process.pid) return true;
+  try {
+    const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    if (cmdline && !cmdline.includes("muse-agents")) return false;
+  } catch {
+    // No /proc (non-Linux) or process vanished mid-check: keep alive verdict.
+  }
+  return true;
 }
 
 async function readLock(file) {
